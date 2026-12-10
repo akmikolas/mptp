@@ -105,7 +105,7 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 		return fmt.Errorf("auth rejected: %s", strings.TrimSpace(string(payload)))
 	}
 
-	// Wait for the server's throughput probe and echo it back.
+	// Wait for the server's throughput probe and echo it back in chunks.
 	typ, payload, err = protocol.ReadFrame(conn)
 	if err != nil {
 		return fmt.Errorf("probe: %w", err)
@@ -114,11 +114,15 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 		return fmt.Errorf("unexpected frame %d during probe", typ)
 	}
 	n := int(binary.LittleEndian.Uint32(payload))
-	if n <= 0 || n > protocol.MaxPayload {
+	chunk := protocol.ProbeChunkSize
+	if n <= 0 || n > protocol.MaxPayload || n%chunk != 0 {
 		return fmt.Errorf("bad probe size %d", n)
 	}
-	if err := protocol.WriteFrame(conn, protocol.TypeProbeAck, bytes.Repeat([]byte{'P'}, n)); err != nil {
-		return fmt.Errorf("probe ack: %w", err)
+	chunkData := bytes.Repeat([]byte{'P'}, chunk)
+	for sent := 0; sent < n; sent += chunk {
+		if err := protocol.WriteFrame(conn, protocol.TypeProbeAck, chunkData); err != nil {
+			return fmt.Errorf("probe ack: %w", err)
+		}
 	}
 	_ = conn.SetDeadline(time.Time{})
 
@@ -275,7 +279,8 @@ func smuxConfig() *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveInterval = 20 * time.Second
 	cfg.KeepAliveTimeout = 60 * time.Second
-	cfg.MaxStreamBuffer = 256 * 1024
-	cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+	cfg.MaxFrameSize = 65535
+	cfg.MaxStreamBuffer = 4 * 1024 * 1024
+	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
 	return cfg
 }

@@ -24,6 +24,11 @@ const (
 
 	headerLen  = 10
 	MaxPayload = 1 << 20 // 1 MiB
+
+	// ProbeChunkSize is the fixed payload size of each PROBE_ACK frame. The
+	// probe is split into chunks so the relay can measure the tail rate and
+	// avoid TCP slow-start bias.
+	ProbeChunkSize = 256 * 1024
 )
 
 // Frame types used during channel setup.

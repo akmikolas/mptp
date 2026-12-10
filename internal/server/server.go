@@ -53,6 +53,10 @@ type Server struct {
 	mu        sync.Mutex
 	chans     []*Channel
 	listeners []net.Listener
+
+	// probeMu serializes throughput probes so concurrent channels do not
+	// compete for the same uplink (which would make every channel look slow).
+	probeMu sync.Mutex
 }
 
 // New creates a Server.
@@ -125,6 +129,47 @@ func (s *Server) closeListeners() {
 
 // ---------------------------------------------------------------- channels
 
+func (s *Server) probe(conn net.Conn) (float64, error) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+
+	n := s.cfg.ProbeBytes
+	chunk := protocol.ProbeChunkSize
+	chunks := n / chunk
+	if chunks < 2 {
+		chunks = 2
+		n = chunks * chunk
+	}
+	hdr := make([]byte, 4)
+	binary.LittleEndian.PutUint32(hdr, uint32(n))
+	if err := protocol.WriteFrame(conn, protocol.TypeProbe, hdr); err != nil {
+		return 0, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(s.cfg.ProbeTimeout())); err != nil {
+		return 0, err
+	}
+	var arrivals []time.Time
+	for i := 0; i < chunks; i++ {
+		typ, payload, err := protocol.ReadFrame(conn)
+		if err != nil {
+			return 0, err
+		}
+		if typ != protocol.TypeProbeAck || len(payload) != chunk {
+			return 0, fmt.Errorf("unexpected probe reply (type=%d len=%d)", typ, len(payload))
+		}
+		arrivals = append(arrivals, time.Now())
+	}
+	// Measure the tail half only: the first chunks are dominated by TCP slow
+	// start and would make every channel look slow.
+	mid := chunks / 2
+	tailBytes := float64((chunks - mid) * chunk)
+	tailElapsed := arrivals[chunks-1].Sub(arrivals[mid-1]).Seconds()
+	if tailElapsed <= 0 {
+		return 0, fmt.Errorf("probe timing error")
+	}
+	return tailBytes * 8 / tailElapsed / 1e6, nil
+}
+
 func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	remote := conn.RemoteAddr().String()
 	conn.SetDeadline(time.Now().Add(channelHandshakeTimeout))
@@ -146,25 +191,13 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	}
 
 	// Throughput probe: server asks, client echoes probe_bytes; we measure.
-	n := s.cfg.ProbeBytes
-	hdr := make([]byte, 4)
-	binary.LittleEndian.PutUint32(hdr, uint32(n))
-	start := time.Now()
-	if err := protocol.WriteFrame(conn, protocol.TypeProbe, hdr); err != nil {
+	// Probes are serialized: parallel probes would share the home uplink and
+	// every channel would look equally slow.
+	rateMbps, err := s.probe(conn)
+	if err != nil {
 		conn.Close()
 		return
 	}
-	if err := conn.SetDeadline(time.Now().Add(s.cfg.ProbeTimeout())); err != nil {
-		conn.Close()
-		return
-	}
-	typ, payload, err = protocol.ReadFrame(conn)
-	if err != nil || typ != protocol.TypeProbeAck || len(payload) != n {
-		conn.Close()
-		return
-	}
-	elapsed := time.Since(start)
-	rateMbps := float64(n) * 8 / elapsed.Seconds() / 1e6
 	if rateMbps < s.cfg.ProbeThresholdMbps {
 		s.log.Warn("channel too slow, dropping",
 			"peer", remote, "rate_mbps", fmt.Sprintf("%.1f", rateMbps),
@@ -334,7 +367,8 @@ func smuxConfig() *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveInterval = 20 * time.Second
 	cfg.KeepAliveTimeout = 60 * time.Second
-	cfg.MaxStreamBuffer = 256 * 1024
-	cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+	cfg.MaxFrameSize = 65535
+	cfg.MaxStreamBuffer = 4 * 1024 * 1024
+	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
 	return cfg
 }

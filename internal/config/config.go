@@ -53,10 +53,10 @@ func (c *Server) ApplyDefaults() {
 		c.PoolSize = 8
 	}
 	if c.ProbeBytes <= 0 {
-		c.ProbeBytes = 256 * 1024
+		c.ProbeBytes = 1 << 20
 	}
 	if c.ProbeTimeoutSeconds <= 0 {
-		c.ProbeTimeoutSeconds = 3
+		c.ProbeTimeoutSeconds = 6
 	}
 	if c.ProbeThresholdMbps <= 0 {
 		c.ProbeThresholdMbps = 16

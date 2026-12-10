@@ -22,9 +22,10 @@
 ```
 
 - **通道**：每条通道是一条经过 Xray REALITY 的独立 TCP 连接，带有独立"抽签"；
-- **探测**：通道建立时，server 让 client 回环 `probe_bytes` 字节并计时，
-  低于 `probe_threshold_mbps` 的通道**立即丢弃**，client 自动重建（重新抽签）；
-- **复用**：通道通过后包在 smux 会话里，每条业务连接是一个 smux stream；
+- **探测**：通道建立时，server 让 client 分块回环 `probe_bytes` 字节，
+  **只统计后半段速率**（避开 TCP 慢启动）；低于 `probe_threshold_mbps` 的通道
+  **立即丢弃**，client 自动重建（重新抽签）。探测串行执行，避免多通道互抢上行；
+- **复用**：通道通过后包在 smux 会话里（窗口 4MB / 帧 64KB），每条业务连接是一个 smux stream；
 - **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
   server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
 
@@ -88,8 +89,8 @@ magic "MPTP" (4) | version (1) | type (1) | payload len (4, LE) | payload
 |---|---|---|
 | `HELLO` | client→server | `nonce(16) || HMAC-SHA256(token, nonce)(32)` |
 | `HELLO_OK` / `AUTH_ERR` | server→client | 认证结果 |
-| `PROBE` | server→client | `uint32 n`，要求回环 n 字节 |
-| `PROBE_ACK` | client→server | n 字节数据 |
+| `PROBE` | server→client | `uint32 n`，要求回环 n 字节（256KB 一块） |
+| `PROBE_ACK` | client→server | 每块 256KB，共 n/256KB 帧；relay 只用后半段计算速率 |
 
 探测通过后，该 TCP 连接升级为 smux 会话；每个业务连接是一个 smux stream，
 stream 首行是 `OPEN <proxy-name>`，client 回复 `OK` 或 `ERR <reason>`，随后为原始字节流。

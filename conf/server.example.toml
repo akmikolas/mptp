@@ -9,10 +9,12 @@ token = "change-me-to-a-long-random-string"
 # Pool sizing: keep this >= expected concurrent browser connections / 4.
 pool_size = 8
 
-# Throughput probe: every new channel echoes probe_bytes and is kept only if it
-# sustains at least probe_threshold_mbps.
-probe_bytes = 262144
-probe_timeout_seconds = 3
+# Throughput probe: every new channel echoes probe_bytes in 256KB chunks.
+# The relay measures only the tail half (avoids TCP slow-start bias) and keeps
+# the channel only if it sustains at least probe_threshold_mbps. Probes are
+# serialized so concurrent channels do not compete for the same uplink.
+probe_bytes = 1048576
+probe_timeout_seconds = 6
 probe_threshold_mbps = 16
 
 # How long an incoming user connection may wait for a healthy channel.
