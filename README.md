@@ -23,8 +23,11 @@
 
 - **通道**：每条通道是一条经过 Xray REALITY 的独立 TCP 连接，带有独立"抽签"；
 - **探测**：通道建立时，server 让 client 分块回环 `probe_bytes` 字节，
-  **只统计后半段速率**（避开 TCP 慢启动）；低于 `probe_threshold_mbps` 的通道
-  **立即丢弃**，client 自动重建（重新抽签）。探测串行执行，避免多通道互抢上行；
+  **只统计后半段速率**（避开 TCP 慢启动）；首块超过 `quick_reject_ms` 直接判慢；
+  低于 `probe_threshold_mbps` 的通道**立即丢弃**，client 自动重建（重新抽签）。
+  探测串行执行，避免多通道互抢上行；client 启动时按 `stagger_ms` 错峰建连；
+- **周期复检**：每 `reprobe_interval_seconds` 对空闲通道重新探测，退化到阈值以下的
+  通道会被移出池并断开（client 自动重连重抽签）；
 - **复用**：通道通过后包在 smux 会话里（窗口 4MB / 帧 64KB），每条业务连接是一个 smux stream；
 - **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
   server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
@@ -69,6 +72,9 @@ make vet test
 | `token` | 通道认证 token（HMAC 握手） |
 | `pool_size` | 期望维持的快通道数量（建议 ≥ 并发连接数/4） |
 | `probe_bytes` / `probe_threshold_mbps` | 探测大小与快通道阈值 |
+| `quick_reject_ms` | 首块探测超过该时长直接判慢（加速预热） |
+| `reprobe_interval_seconds` | 空闲通道周期复检间隔（0 关闭） |
+| `metrics_listen` | Prometheus 文本指标监听（空 = 关闭） |
 | `queue_timeout_seconds` | 无快通道时用户连接排队时长 |
 | `[[listeners]]` | nginx upstream 指向的本地端口 → 名字 |
 
@@ -109,7 +115,25 @@ mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配�
 
 详见 `docs/` 下的分析（待补充）。
 
+## 指标（Prometheus 文本格式）
+
+`metrics_listen` 启用后访问 `http://<addr>/metrics`：
+
+| 指标 | 类型 | 说明 |
+|---|---|---|
+| `mptp_channels_healthy` | gauge | 当前健康通道数 |
+| `mptp_channel_rate_mbps{id}` | gauge | 每条通道最近一次实测速率 |
+| `mptp_streams_active` | gauge | 活跃业务流数 |
+| `mptp_channel_accepted_total` | counter | 通过探测入池的通道数 |
+| `mptp_channel_slow_dropped_total` | counter | 建立时探测太慢被丢弃的通道数 |
+| `mptp_channel_reprobe_ok_total` | counter | 复检通过的次数 |
+| `mptp_channel_reprobe_slow_dropped_total` | counter | 复检退化被移出池的次数 |
+| `mptp_user_conns_total` / `mptp_user_conns_rejected_total` | counter | 用户连接总数 / 无通道被拒数 |
+| `mptp_uptime_seconds` | gauge | 进程运行时长 |
+
 ## 状态
 
-P1（MVP）：单/多 listener、通道池、吞吐探测、smux 复用、TOML 配置、静态二进制。
-后续：Prometheus 指标、平滑重载、mTLS、UDP（按需）。
+- **P1（已完成）**：单二进制、通道池、吞吐探测、smux 复用、声明式配置、静态编译；
+- **P2（已完成）**：Prometheus 指标、周期复检 + 慢通道 drain、快速拒绝预热优化、
+  客户端探测应答、错峰启动、e2e 覆盖指标与复检；
+- **P3（待做）**：goreleaser 发布、平滑重载（SIGHUP）、可选 mTLS、24h 浸泡测试、灰度上生产。

@@ -1,8 +1,9 @@
 // Package server implements the mptp HK-side relay.
 //
 // It accepts channel connections from home bridges, probes each channel's
-// throughput, keeps the fast ones in a pool, and forwards user connections
-// arriving on its listeners to the home side over the best channel.
+// throughput, keeps the fast ones in a pool, periodically re-probes idle
+// channels, and forwards user connections arriving on its listeners to the
+// home side over the least-loaded healthy channel.
 package server
 
 import (
@@ -13,8 +14,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
-	"sort"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"github.com/xtaci/smux"
 
 	"github.com/akmikolas/mptp/internal/config"
+	"github.com/akmikolas/mptp/internal/metrics"
 	"github.com/akmikolas/mptp/internal/protocol"
 )
 
@@ -36,13 +39,21 @@ const (
 
 // Channel is one accepted bridge connection carrying an smux session.
 type Channel struct {
-	id       uint64
-	conn     net.Conn
-	sess     *smux.Session
-	rateMbps float64
-	streams  atomic.Int32
-	closed   atomic.Bool
+	id    uint64
+	conn  net.Conn
+	sess  *smux.Session
+	rates atomic.Uint64 // math.Float64bits of the last measured Mbps
+
+	streams atomic.Int32
+	closed  atomic.Bool
+	probing atomic.Bool
 }
+
+// SetRateMbps stores the last measured throughput.
+func (c *Channel) SetRateMbps(v float64) { c.rates.Store(math.Float64bits(v)) }
+
+// RateMbps returns the last measured throughput.
+func (c *Channel) RateMbps() float64 { return math.Float64frombits(c.rates.Load()) }
 
 // Server is the relay.
 type Server struct {
@@ -57,16 +68,33 @@ type Server struct {
 	// probeMu serializes throughput probes so concurrent channels do not
 	// compete for the same uplink (which would make every channel look slow).
 	probeMu sync.Mutex
+
+	m *metrics.Registry
+
+	channelAccepted    *atomic.Uint64
+	channelSlowDropped *atomic.Uint64
+	channelReprobeOK   *atomic.Uint64
+	channelReprobeBad  *atomic.Uint64
+	userConns          *atomic.Uint64
+	userRejected       *atomic.Uint64
 }
 
 // New creates a Server.
 func New(cfg *config.Server, log *slog.Logger) *Server {
 	cfg.ApplyDefaults()
-	return &Server{cfg: cfg, log: log}
+	s := &Server{cfg: cfg, log: log}
+	s.m = metrics.New(s.snapshot)
+	s.channelAccepted = s.m.Counter("mptp_channel_accepted_total")
+	s.channelSlowDropped = s.m.Counter("mptp_channel_slow_dropped_total")
+	s.channelReprobeOK = s.m.Counter("mptp_channel_reprobe_ok_total")
+	s.channelReprobeBad = s.m.Counter("mptp_channel_reprobe_slow_dropped_total")
+	s.userConns = s.m.Counter("mptp_user_conns_total")
+	s.userRejected = s.m.Counter("mptp_user_conns_rejected_total")
+	return s
 }
 
-// Run starts the channel listener and all proxy listeners, blocking until ctx
-// is cancelled.
+// Run starts the channel listener, proxy listeners, metrics endpoint and the
+// periodic channel re-probe loop, blocking until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
 	chLn, err := net.Listen("tcp", s.cfg.ChannelListen)
 	if err != nil {
@@ -104,6 +132,19 @@ func (s *Server) Run(ctx context.Context) error {
 		}()
 	}
 
+	if s.cfg.MetricsListen != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", s.m.Handler())
+		go func() {
+			s.log.Info("metrics listener ready", "addr", s.cfg.MetricsListen)
+			if err := http.ListenAndServe(s.cfg.MetricsListen, mux); err != nil {
+				s.log.Warn("metrics server stopped", "err", err)
+			}
+		}()
+	}
+
+	go s.reprobeLoop(ctx)
+
 	<-ctx.Done()
 	s.log.Info("shutting down")
 	s.closeListeners()
@@ -129,47 +170,6 @@ func (s *Server) closeListeners() {
 
 // ---------------------------------------------------------------- channels
 
-func (s *Server) probe(conn net.Conn) (float64, error) {
-	s.probeMu.Lock()
-	defer s.probeMu.Unlock()
-
-	n := s.cfg.ProbeBytes
-	chunk := protocol.ProbeChunkSize
-	chunks := n / chunk
-	if chunks < 2 {
-		chunks = 2
-		n = chunks * chunk
-	}
-	hdr := make([]byte, 4)
-	binary.LittleEndian.PutUint32(hdr, uint32(n))
-	if err := protocol.WriteFrame(conn, protocol.TypeProbe, hdr); err != nil {
-		return 0, err
-	}
-	if err := conn.SetDeadline(time.Now().Add(s.cfg.ProbeTimeout())); err != nil {
-		return 0, err
-	}
-	var arrivals []time.Time
-	for i := 0; i < chunks; i++ {
-		typ, payload, err := protocol.ReadFrame(conn)
-		if err != nil {
-			return 0, err
-		}
-		if typ != protocol.TypeProbeAck || len(payload) != chunk {
-			return 0, fmt.Errorf("unexpected probe reply (type=%d len=%d)", typ, len(payload))
-		}
-		arrivals = append(arrivals, time.Now())
-	}
-	// Measure the tail half only: the first chunks are dominated by TCP slow
-	// start and would make every channel look slow.
-	mid := chunks / 2
-	tailBytes := float64((chunks - mid) * chunk)
-	tailElapsed := arrivals[chunks-1].Sub(arrivals[mid-1]).Seconds()
-	if tailElapsed <= 0 {
-		return 0, fmt.Errorf("probe timing error")
-	}
-	return tailBytes * 8 / tailElapsed / 1e6, nil
-}
-
 func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	remote := conn.RemoteAddr().String()
 	conn.SetDeadline(time.Now().Add(channelHandshakeTimeout))
@@ -190,15 +190,13 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	// Throughput probe: server asks, client echoes probe_bytes; we measure.
-	// Probes are serialized: parallel probes would share the home uplink and
-	// every channel would look equally slow.
 	rateMbps, err := s.probe(conn)
 	if err != nil {
 		conn.Close()
 		return
 	}
 	if rateMbps < s.cfg.ProbeThresholdMbps {
+		s.channelSlowDropped.Add(1)
 		s.log.Warn("channel too slow, dropping",
 			"peer", remote, "rate_mbps", fmt.Sprintf("%.1f", rateMbps),
 			"threshold_mbps", s.cfg.ProbeThresholdMbps)
@@ -212,8 +210,10 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess, rateMbps: rateMbps}
+	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess}
+	ch.SetRateMbps(rateMbps)
 	s.addChannel(ch)
+	s.channelAccepted.Add(1)
 	s.log.Info("channel accepted", "id", ch.id, "peer", remote,
 		"rate_mbps", fmt.Sprintf("%.1f", rateMbps), "pool", s.poolSize())
 
@@ -224,6 +224,63 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 		conn.Close()
 		s.log.Info("channel closed", "id", ch.id, "pool", s.poolSize())
 	}()
+}
+
+// probe measures a channel's throughput by asking the bridge to echo
+// probe_bytes in 256KB chunks. Only the tail half is measured so that TCP
+// slow start does not make every channel look slow. Slow channels are
+// rejected as soon as the first chunk takes longer than quick_reject_ms.
+func (s *Server) probe(conn net.Conn) (float64, error) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+
+	n := s.cfg.ProbeBytes
+	chunk := protocol.ProbeChunkSize
+	chunks := n / chunk
+	if chunks < 2 {
+		chunks = 2
+		n = chunks * chunk
+	}
+	hdr := make([]byte, 4)
+	binary.LittleEndian.PutUint32(hdr, uint32(n))
+	start := time.Now()
+	if err := protocol.WriteFrame(conn, protocol.TypeProbe, hdr); err != nil {
+		return 0, err
+	}
+	if err := conn.SetDeadline(start.Add(s.cfg.ProbeTimeout())); err != nil {
+		return 0, err
+	}
+	arrivals := make([]time.Time, 0, chunks)
+	for i := 0; i < chunks; i++ {
+		typ, payload, err := protocol.ReadFrame(conn)
+		if err != nil {
+			return 0, err
+		}
+		if typ != protocol.TypeProbeAck || len(payload) != chunk {
+			return 0, fmt.Errorf("unexpected probe reply (type=%d len=%d)", typ, len(payload))
+		}
+		arrivals = append(arrivals, time.Now())
+		if i == 0 {
+			first := arrivals[0].Sub(start).Seconds()
+			if first > s.cfg.QuickReject().Seconds() {
+				// Clearly too slow: do not waste time reading the rest.
+				return float64(chunk) * 8 / first / 1e6, nil
+			}
+		}
+	}
+	return tailRate(arrivals, chunk), nil
+}
+
+// tailRate computes the throughput of the second half of the probe.
+func tailRate(arrivals []time.Time, chunk int) float64 {
+	chunks := len(arrivals)
+	mid := chunks / 2
+	tailBytes := float64((chunks - mid) * chunk)
+	tailElapsed := arrivals[chunks-1].Sub(arrivals[mid-1]).Seconds()
+	if tailElapsed <= 0 {
+		return 0
+	}
+	return tailBytes * 8 / tailElapsed / 1e6
 }
 
 func (s *Server) addChannel(ch *Channel) {
@@ -267,6 +324,17 @@ func (s *Server) poolSize() int {
 	return n
 }
 
+// dropChannel removes a channel from the pool and closes its session so the
+// bridge reconnects and re-rolls the dice.
+func (s *Server) dropChannel(ch *Channel, reason string) {
+	if ch.closed.Swap(true) {
+		return
+	}
+	s.removeChannel(ch)
+	_ = ch.sess.Close()
+	s.log.Warn("channel dropped", "id", ch.id, "reason", reason, "pool", s.poolSize())
+}
+
 // pick returns the least-loaded healthy channel, waiting up to timeout.
 func (s *Server) pick(timeout time.Duration) (*Channel, error) {
 	deadline := time.Now().Add(timeout)
@@ -275,7 +343,7 @@ func (s *Server) pick(timeout time.Duration) (*Channel, error) {
 		var best *Channel
 		bestN := int32(1<<31 - 1)
 		for _, ch := range s.chans {
-			if ch.closed.Load() {
+			if ch.closed.Load() || ch.probing.Load() {
 				continue
 			}
 			n := ch.streams.Load()
@@ -295,11 +363,94 @@ func (s *Server) pick(timeout time.Duration) (*Channel, error) {
 	}
 }
 
+// ---------------------------------------------------------------- re-probe
+
+func (s *Server) reprobeLoop(ctx context.Context) {
+	interval := s.cfg.ReprobeInterval()
+	if interval <= 0 {
+		return
+	}
+	s.log.Info("channel re-probe loop started", "interval_s", int(interval.Seconds()))
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.reprobeAll()
+		}
+	}
+}
+
+func (s *Server) reprobeAll() {
+	s.mu.Lock()
+	chans := append([]*Channel(nil), s.chans...)
+	s.mu.Unlock()
+	for _, ch := range chans {
+		if ch.closed.Load() || ch.streams.Load() != 0 {
+			continue
+		}
+		if !ch.probing.CompareAndSwap(false, true) {
+			continue
+		}
+		rate, err := s.reprobe(ch)
+		ch.probing.Store(false)
+		if err != nil {
+			s.dropChannel(ch, "reprobe error: "+err.Error())
+			continue
+		}
+		ch.SetRateMbps(rate)
+		if rate < s.cfg.ProbeThresholdMbps {
+			s.channelReprobeBad.Add(1)
+			s.dropChannel(ch, fmt.Sprintf("degraded to %.1f Mbps", rate))
+			continue
+		}
+		s.channelReprobeOK.Add(1)
+		s.log.Debug("channel re-probe ok", "id", ch.id, "rate_mbps", fmt.Sprintf("%.1f", rate))
+	}
+}
+
+// reprobe measures an existing channel through a dedicated smux stream. The
+// bridge answers "PROBE <n>" on a stream by echoing n bytes.
+func (s *Server) reprobe(ch *Channel) (float64, error) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+
+	n := s.cfg.ProbeBytes
+	chunk := protocol.ProbeChunkSize
+	chunks := n / chunk
+	if chunks < 2 {
+		chunks = 2
+		n = chunks * chunk
+	}
+	stream, err := ch.sess.OpenStream()
+	if err != nil {
+		return 0, err
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(s.cfg.ProbeTimeout()))
+	if _, err := fmt.Fprintf(stream, "PROBE %d\n", n); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, chunk)
+	arrivals := make([]time.Time, 0, chunks)
+	for i := 0; i < chunks; i++ {
+		if _, err := io.ReadFull(stream, buf); err != nil {
+			return 0, err
+		}
+		arrivals = append(arrivals, time.Now())
+	}
+	return tailRate(arrivals, chunk), nil
+}
+
 // ---------------------------------------------------------------- listeners
 
 func (s *Server) handleUserConn(name string, conn net.Conn) {
+	s.userConns.Add(1)
 	ch, err := s.pick(s.cfg.QueueTimeout())
 	if err != nil {
+		s.userRejected.Add(1)
 		s.log.Warn("reject user conn: no channel", "listener", name, "peer", conn.RemoteAddr().String())
 		conn.Close()
 		return
@@ -350,16 +501,31 @@ func (s *Server) pipe(userConn net.Conn, stream *smux.Stream, streamReader io.Re
 	wg.Wait()
 }
 
-// Stats returns a snapshot of the channel pool (for logging/metrics).
-func (s *Server) Stats() []string {
+// ---------------------------------------------------------------- metrics
+
+func (s *Server) snapshot() []metrics.Sample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lines := make([]string, 0, len(s.chans))
+	healthy := 0
+	var streams int64
+	samples := make([]metrics.Sample, 0, len(s.chans)+2)
 	for _, ch := range s.chans {
-		lines = append(lines, fmt.Sprintf("id=%d rate=%.1fMbps streams=%d", ch.id, ch.rateMbps, ch.streams.Load()))
+		if ch.closed.Load() {
+			continue
+		}
+		healthy++
+		streams += int64(ch.streams.Load())
+		samples = append(samples, metrics.Sample{
+			Name:   "mptp_channel_rate_mbps",
+			Labels: fmt.Sprintf(`id="%d"`, ch.id),
+			Value:  ch.RateMbps(),
+		})
 	}
-	sort.Strings(lines)
-	return lines
+	samples = append(samples,
+		metrics.Sample{Name: "mptp_channels_healthy", Value: float64(healthy)},
+		metrics.Sample{Name: "mptp_streams_active", Value: float64(streams)},
+	)
+	return samples
 }
 
 func smuxConfig() *smux.Config {

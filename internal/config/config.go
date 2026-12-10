@@ -23,14 +23,17 @@ type Proxy struct {
 
 // Server is the HK-side configuration.
 type Server struct {
-	ChannelListen       string     `toml:"channel_listen"`
-	Token               string     `toml:"token"`
-	PoolSize            int        `toml:"pool_size"`
-	ProbeBytes          int        `toml:"probe_bytes"`
-	ProbeTimeoutSeconds int        `toml:"probe_timeout_seconds"`
-	ProbeThresholdMbps  float64    `toml:"probe_threshold_mbps"`
-	QueueTimeoutSeconds int        `toml:"queue_timeout_seconds"`
-	Listeners           []Listener `toml:"listeners"`
+	ChannelListen          string     `toml:"channel_listen"`
+	Token                  string     `toml:"token"`
+	PoolSize               int        `toml:"pool_size"`
+	ProbeBytes             int        `toml:"probe_bytes"`
+	ProbeTimeoutSeconds    int        `toml:"probe_timeout_seconds"`
+	ProbeThresholdMbps     float64    `toml:"probe_threshold_mbps"`
+	QueueTimeoutSeconds    int        `toml:"queue_timeout_seconds"`
+	ReprobeIntervalSeconds int        `toml:"reprobe_interval_seconds"`
+	QuickRejectMS          int        `toml:"quick_reject_ms"`
+	MetricsListen          string     `toml:"metrics_listen"`
+	Listeners              []Listener `toml:"listeners"`
 }
 
 // Client is the home-side configuration.
@@ -41,6 +44,7 @@ type Client struct {
 	PoolSize           int     `toml:"pool_size"`
 	ReconnectBackoffMS int     `toml:"reconnect_backoff_ms"`
 	DialTimeoutSeconds int     `toml:"dial_timeout_seconds"`
+	StaggerMS          int     `toml:"stagger_ms"`
 	Proxies            []Proxy `toml:"proxies"`
 }
 
@@ -63,6 +67,12 @@ func (c *Server) ApplyDefaults() {
 	}
 	if c.QueueTimeoutSeconds <= 0 {
 		c.QueueTimeoutSeconds = 3
+	}
+	if c.ReprobeIntervalSeconds <= 0 {
+		c.ReprobeIntervalSeconds = 60
+	}
+	if c.QuickRejectMS <= 0 {
+		c.QuickRejectMS = 500
 	}
 }
 
@@ -97,6 +107,9 @@ func (c *Client) ApplyDefaults() {
 	}
 	if c.DialTimeoutSeconds <= 0 {
 		c.DialTimeoutSeconds = 10
+	}
+	if c.StaggerMS < 0 {
+		c.StaggerMS = 0
 	}
 }
 
@@ -162,6 +175,15 @@ func (c *Server) ProbeTimeout() time.Duration {
 }
 func (c *Server) QueueTimeout() time.Duration {
 	return time.Duration(c.QueueTimeoutSeconds) * time.Second
+}
+func (c *Server) ReprobeInterval() time.Duration {
+	return time.Duration(c.ReprobeIntervalSeconds) * time.Second
+}
+func (c *Server) QuickReject() time.Duration {
+	return time.Duration(c.QuickRejectMS) * time.Millisecond
+}
+func (c *Client) Stagger() time.Duration {
+	return time.Duration(c.StaggerMS) * time.Millisecond
 }
 func (c *Client) ReconnectBackoff() time.Duration {
 	return time.Duration(c.ReconnectBackoffMS) * time.Millisecond

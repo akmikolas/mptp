@@ -44,8 +44,19 @@ func New(cfg *config.Client, log *slog.Logger) *Client {
 func (c *Client) Run(ctx context.Context) error {
 	c.log.Info("bridge starting", "server", c.cfg.ServerAddr,
 		"socks5", c.cfg.Socks5, "pool_size", c.cfg.PoolSize, "proxies", len(c.proxies))
+	stagger := c.cfg.Stagger()
 	for i := 0; i < c.cfg.PoolSize; i++ {
-		go c.channelLoop(ctx, i)
+		worker := i
+		go func() {
+			if stagger > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Duration(worker) * stagger):
+				}
+			}
+			c.channelLoop(ctx, worker)
+		}()
 	}
 	<-ctx.Done()
 	return nil
@@ -149,6 +160,25 @@ func (c *Client) handleStream(stream *smux.Stream) {
 		return
 	}
 	fields := strings.Fields(line)
+	if len(fields) == 2 && fields[0] == "PROBE" {
+		// Re-probe request from the relay: echo n bytes in 256KB chunks.
+		n, err := strconv.Atoi(fields[1])
+		if err != nil || n <= 0 || n > protocol.MaxPayload {
+			return
+		}
+		data := bytes.Repeat([]byte{'P'}, protocol.ProbeChunkSize)
+		for sent := 0; sent < n; {
+			k := len(data)
+			if rem := n - sent; rem < k {
+				k = rem
+			}
+			if _, err := stream.Write(data[:k]); err != nil {
+				return
+			}
+			sent += k
+		}
+		return
+	}
 	if len(fields) != 2 || fields[0] != "OPEN" {
 		_, _ = fmt.Fprint(stream, "ERR bad request\n")
 		return

@@ -13,12 +13,21 @@ pool_size = 8
 # The relay measures only the tail half (avoids TCP slow-start bias) and keeps
 # the channel only if it sustains at least probe_threshold_mbps. Probes are
 # serialized so concurrent channels do not compete for the same uplink.
+# First chunk slower than quick_reject_ms fails immediately.
 probe_bytes = 1048576
-probe_timeout_seconds = 6
+probe_timeout_seconds = 8
 probe_threshold_mbps = 16
+quick_reject_ms = 500
 
 # How long an incoming user connection may wait for a healthy channel.
 queue_timeout_seconds = 3
+
+# Periodic re-probe of idle channels: a channel that degraded below the
+# threshold is removed and the bridge reconnects (0 disables).
+reprobe_interval_seconds = 60
+
+# Prometheus text metrics (0.0.4). Leave empty to disable.
+metrics_listen = "127.0.0.1:9911"
 
 # nginx upstreams point at these listeners.
 [[listeners]]

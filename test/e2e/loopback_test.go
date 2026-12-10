@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,19 +54,22 @@ func TestLoopback(t *testing.T) {
 
 	channelPort := freePort(t)
 	listenerPort := freePort(t)
+	metricsPort := freePort(t)
 	token := "e2e-token"
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	srvCfg := &config.Server{
-		ChannelListen:       fmt.Sprintf("127.0.0.1:%d", channelPort),
-		Token:               token,
-		PoolSize:            2,
-		ProbeBytes:          65536,
-		ProbeTimeoutSeconds: 3,
-		ProbeThresholdMbps:  1,
-		QueueTimeoutSeconds: 5,
-		Listeners:           []config.Listener{{Name: "target", Listen: fmt.Sprintf("127.0.0.1:%d", listenerPort)}},
+		ChannelListen:          fmt.Sprintf("127.0.0.1:%d", channelPort),
+		Token:                  token,
+		PoolSize:               2,
+		ProbeBytes:             65536,
+		ProbeTimeoutSeconds:    3,
+		ProbeThresholdMbps:     1,
+		QueueTimeoutSeconds:    5,
+		ReprobeIntervalSeconds: 1,
+		MetricsListen:          fmt.Sprintf("127.0.0.1:%d", metricsPort),
+		Listeners:              []config.Listener{{Name: "target", Listen: fmt.Sprintf("127.0.0.1:%d", listenerPort)}},
 	}
 	cliCfg := &config.Client{
 		ServerAddr:         fmt.Sprintf("127.0.0.1:%d", channelPort),
@@ -104,6 +108,50 @@ func TestLoopback(t *testing.T) {
 	}
 	if string(body) != "hello from mptp target" {
 		t.Fatalf("body = %q", body)
+	}
+
+	// Metrics endpoint must expose channel gauges and counters.
+	metricsURL := fmt.Sprintf("http://127.0.0.1:%d/metrics", metricsPort)
+	var metricsBody []byte
+	var lastErr error
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(metricsURL)
+		if err == nil {
+			metricsBody, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if strings.Contains(string(metricsBody), "mptp_channels_healthy 2") {
+				lastErr = nil
+				break
+			}
+			lastErr = fmt.Errorf("body missing gauge: %q", string(metricsBody))
+		} else {
+			lastErr = err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if lastErr != nil {
+		t.Logf("metrics fetch error: %v", lastErr)
+	}
+	if !strings.Contains(string(metricsBody), "mptp_channels_healthy 2") {
+		t.Fatalf("metrics missing channels gauge:\n%s", metricsBody)
+	}
+	for _, want := range []string{"mptp_channel_rate_mbps", "mptp_channel_accepted_total", "mptp_streams_active"} {
+		if !strings.Contains(string(metricsBody), want) {
+			t.Fatalf("metrics missing %s", want)
+		}
+	}
+
+	// Let the periodic re-probe run at least once and ensure the tunnel still works.
+	time.Sleep(2500 * time.Millisecond)
+	resp2, err := http.Get(base)
+	if err != nil {
+		t.Fatalf("request after re-probe: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status after re-probe = %d", resp2.StatusCode)
 	}
 
 	// Parallel requests exercise several smux streams.

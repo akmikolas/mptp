@@ -13,6 +13,10 @@ socks5 = "127.0.0.1:11081"
 # Keep several channels: each one is an independent TLS flow, and the relay
 # only keeps the ones whose probe throughput is good.
 pool_size = 8
+
+# Delay between worker starts, so the relay's serialized probes are not all
+# queued at once during startup (milliseconds).
+stagger_ms = 150
 reconnect_backoff_ms = 500
 dial_timeout_seconds = 10
 
