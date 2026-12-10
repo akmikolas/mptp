@@ -1,0 +1,28 @@
+# mptp server example (HK relay side)
+#
+# The channel listener must NOT be exposed publicly: the bridge reaches it
+# through the local Xray REALITY tunnel, so it only needs to accept connections
+# originating from the relay host itself.
+channel_listen = "0.0.0.0:19201"
+token = "change-me-to-a-long-random-string"
+
+# Pool sizing: keep this >= expected concurrent browser connections / 4.
+pool_size = 8
+
+# Throughput probe: every new channel echoes probe_bytes and is kept only if it
+# sustains at least probe_threshold_mbps.
+probe_bytes = 262144
+probe_timeout_seconds = 3
+probe_threshold_mbps = 16
+
+# How long an incoming user connection may wait for a healthy channel.
+queue_timeout_seconds = 3
+
+# nginx upstreams point at these listeners.
+[[listeners]]
+name = "pve"
+listen = "127.0.0.1:19200"
+
+[[listeners]]
+name = "ragflow"
+listen = "127.0.0.1:19202"

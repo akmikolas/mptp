@@ -1,0 +1,171 @@
+// Package config loads and validates mptp TOML configuration.
+package config
+
+import (
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Listener is a server-side entry point (nginx upstream points at it).
+type Listener struct {
+	Name   string `toml:"name"`
+	Listen string `toml:"listen"`
+}
+
+// Proxy is a client-side declaration of a local service.
+type Proxy struct {
+	Name  string `toml:"name"`
+	Local string `toml:"local"`
+}
+
+// Server is the HK-side configuration.
+type Server struct {
+	ChannelListen       string     `toml:"channel_listen"`
+	Token               string     `toml:"token"`
+	PoolSize            int        `toml:"pool_size"`
+	ProbeBytes          int        `toml:"probe_bytes"`
+	ProbeTimeoutSeconds int        `toml:"probe_timeout_seconds"`
+	ProbeThresholdMbps  float64    `toml:"probe_threshold_mbps"`
+	QueueTimeoutSeconds int        `toml:"queue_timeout_seconds"`
+	Listeners           []Listener `toml:"listeners"`
+}
+
+// Client is the home-side configuration.
+type Client struct {
+	ServerAddr         string  `toml:"server_addr"`
+	Token              string  `toml:"token"`
+	Socks5             string  `toml:"socks5"`
+	PoolSize           int     `toml:"pool_size"`
+	ReconnectBackoffMS int     `toml:"reconnect_backoff_ms"`
+	DialTimeoutSeconds int     `toml:"dial_timeout_seconds"`
+	Proxies            []Proxy `toml:"proxies"`
+}
+
+// ApplyDefaults fills in zero-value server options.
+func (c *Server) ApplyDefaults() {
+	if c.ChannelListen == "" {
+		c.ChannelListen = "0.0.0.0:19201"
+	}
+	if c.PoolSize <= 0 {
+		c.PoolSize = 8
+	}
+	if c.ProbeBytes <= 0 {
+		c.ProbeBytes = 256 * 1024
+	}
+	if c.ProbeTimeoutSeconds <= 0 {
+		c.ProbeTimeoutSeconds = 3
+	}
+	if c.ProbeThresholdMbps <= 0 {
+		c.ProbeThresholdMbps = 16
+	}
+	if c.QueueTimeoutSeconds <= 0 {
+		c.QueueTimeoutSeconds = 3
+	}
+}
+
+func (c *Server) validate() error {
+	if c.Token == "" {
+		return fmt.Errorf("server.token must not be empty")
+	}
+	if len(c.Listeners) == 0 {
+		return fmt.Errorf("server: at least one [[listeners]] entry is required")
+	}
+	seen := map[string]bool{}
+	for i := range c.Listeners {
+		l := &c.Listeners[i]
+		if l.Name == "" || l.Listen == "" {
+			return fmt.Errorf("server.listeners[%d]: name and listen are required", i)
+		}
+		if seen[l.Name] {
+			return fmt.Errorf("server.listeners: duplicate name %q", l.Name)
+		}
+		seen[l.Name] = true
+	}
+	return nil
+}
+
+// ApplyDefaults fills in zero-value client options.
+func (c *Client) ApplyDefaults() {
+	if c.PoolSize <= 0 {
+		c.PoolSize = 8
+	}
+	if c.ReconnectBackoffMS <= 0 {
+		c.ReconnectBackoffMS = 500
+	}
+	if c.DialTimeoutSeconds <= 0 {
+		c.DialTimeoutSeconds = 10
+	}
+}
+
+func (c *Client) validate() error {
+	if c.ServerAddr == "" {
+		return fmt.Errorf("client.server_addr is required")
+	}
+	if c.Token == "" {
+		return fmt.Errorf("client.token must not be empty")
+	}
+	if len(c.Proxies) == 0 {
+		return fmt.Errorf("client: at least one [[proxies]] entry is required")
+	}
+	seen := map[string]bool{}
+	for i := range c.Proxies {
+		p := &c.Proxies[i]
+		if p.Name == "" || p.Local == "" {
+			return fmt.Errorf("client.proxies[%d]: name and local are required", i)
+		}
+		if seen[p.Name] {
+			return fmt.Errorf("client.proxies: duplicate name %q", p.Name)
+		}
+		seen[p.Name] = true
+	}
+	return nil
+}
+
+// LoadServer reads, defaults and validates a server config file.
+func LoadServer(path string) (*Server, error) {
+	var c Server
+	if _, err := toml.DecodeFile(path, &c); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	c.ApplyDefaults()
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// LoadClient reads, defaults and validates a client config file.
+func LoadClient(path string) (*Client, error) {
+	var c Client
+	if _, err := toml.DecodeFile(path, &c); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	c.ApplyDefaults()
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// FileExists reports whether path exists (used by config check).
+func FileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// Durations converted from seconds/ms for convenience.
+func (c *Server) ProbeTimeout() time.Duration {
+	return time.Duration(c.ProbeTimeoutSeconds) * time.Second
+}
+func (c *Server) QueueTimeout() time.Duration {
+	return time.Duration(c.QueueTimeoutSeconds) * time.Second
+}
+func (c *Client) ReconnectBackoff() time.Duration {
+	return time.Duration(c.ReconnectBackoffMS) * time.Millisecond
+}
+func (c *Client) DialTimeout() time.Duration {
+	return time.Duration(c.DialTimeoutSeconds) * time.Second
+}

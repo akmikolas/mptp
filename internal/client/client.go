@@ -1,0 +1,281 @@
+// Package client implements the mptp home-side bridge.
+//
+// It maintains a pool of encrypted channel connections to the server, answers
+// throughput probes, and dials local services on behalf of the server.
+package client
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xtaci/smux"
+
+	"github.com/akmikolas/mptp/internal/config"
+	"github.com/akmikolas/mptp/internal/protocol"
+)
+
+// Client is the home-side bridge.
+type Client struct {
+	cfg     *config.Client
+	log     *slog.Logger
+	proxies map[string]string
+}
+
+// New creates a Client.
+func New(cfg *config.Client, log *slog.Logger) *Client {
+	m := make(map[string]string, len(cfg.Proxies))
+	for _, p := range cfg.Proxies {
+		m[p.Name] = p.Local
+	}
+	cfg.ApplyDefaults()
+	return &Client{cfg: cfg, log: log, proxies: m}
+}
+
+// Run starts pool_size channel workers and blocks until ctx is cancelled.
+func (c *Client) Run(ctx context.Context) error {
+	c.log.Info("bridge starting", "server", c.cfg.ServerAddr,
+		"socks5", c.cfg.Socks5, "pool_size", c.cfg.PoolSize, "proxies", len(c.proxies))
+	for i := 0; i < c.cfg.PoolSize; i++ {
+		go c.channelLoop(ctx, i)
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (c *Client) channelLoop(ctx context.Context, id int) {
+	backoff := c.cfg.ReconnectBackoff()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		start := time.Now()
+		err := c.runChannel(ctx, id)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			c.log.Warn("channel ended", "worker", id, "err", err)
+		}
+		// Long-lived channel resets the backoff; a fast failure grows it.
+		if time.Since(start) > 30*time.Second {
+			backoff = c.cfg.ReconnectBackoff()
+		} else {
+			backoff *= 2
+			if max := 5 * time.Second; backoff > max {
+				backoff = max
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+}
+
+func (c *Client) runChannel(ctx context.Context, id int) error {
+	conn, err := c.dialServer()
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+
+	nonce, err := protocol.NewNonce()
+	if err != nil {
+		return err
+	}
+	if err := protocol.WriteFrame(conn, protocol.TypeHello, protocol.BuildHello(c.cfg.Token, nonce)); err != nil {
+		return err
+	}
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	typ, payload, err := protocol.ReadFrame(conn)
+	if err != nil {
+		return fmt.Errorf("hello: %w", err)
+	}
+	if typ != protocol.TypeHelloOK {
+		return fmt.Errorf("auth rejected: %s", strings.TrimSpace(string(payload)))
+	}
+
+	// Wait for the server's throughput probe and echo it back.
+	typ, payload, err = protocol.ReadFrame(conn)
+	if err != nil {
+		return fmt.Errorf("probe: %w", err)
+	}
+	if typ != protocol.TypeProbe || len(payload) != 4 {
+		return fmt.Errorf("unexpected frame %d during probe", typ)
+	}
+	n := int(binary.LittleEndian.Uint32(payload))
+	if n <= 0 || n > protocol.MaxPayload {
+		return fmt.Errorf("bad probe size %d", n)
+	}
+	if err := protocol.WriteFrame(conn, protocol.TypeProbeAck, bytes.Repeat([]byte{'P'}, n)); err != nil {
+		return fmt.Errorf("probe ack: %w", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+
+	sess, err := smux.Client(conn, smuxConfig())
+	if err != nil {
+		return err
+	}
+	c.log.Info("channel established", "worker", id, "peer", c.cfg.ServerAddr)
+
+	for {
+		stream, err := sess.AcceptStream()
+		if err != nil {
+			return err
+		}
+		go c.handleStream(stream)
+	}
+}
+
+func (c *Client) handleStream(stream *smux.Stream) {
+	defer stream.Close()
+	br := bufio.NewReader(stream)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(line)
+	if len(fields) != 2 || fields[0] != "OPEN" {
+		_, _ = fmt.Fprint(stream, "ERR bad request\n")
+		return
+	}
+	name := fields[1]
+	target, ok := c.proxies[name]
+	if !ok {
+		c.log.Warn("unknown proxy requested", "proxy", name)
+		_, _ = fmt.Fprint(stream, "ERR unknown proxy\n")
+		return
+	}
+	local, err := net.DialTimeout("tcp", target, c.cfg.DialTimeout())
+	if err != nil {
+		c.log.Warn("dial local failed", "proxy", name, "target", target, "err", err)
+		_, _ = fmt.Fprint(stream, "ERR dial local failed\n")
+		return
+	}
+	defer local.Close()
+	if _, err := fmt.Fprint(stream, "OK\n"); err != nil {
+		return
+	}
+	// stream -> local
+	go func() {
+		_, _ = io.Copy(local, br)
+		_ = local.(*net.TCPConn).CloseWrite()
+	}()
+	// local -> stream
+	_, _ = io.Copy(stream, local)
+}
+
+// dialServer connects to the server channel port, optionally through a local
+// SOCKS5 proxy (typically Xray REALITY).
+func (c *Client) dialServer() (net.Conn, error) {
+	if c.cfg.Socks5 == "" {
+		return net.DialTimeout("tcp", c.cfg.ServerAddr, c.cfg.DialTimeout())
+	}
+	return dialSocks5(c.cfg.Socks5, c.cfg.ServerAddr, c.cfg.DialTimeout())
+}
+
+// dialSocks5 performs a minimal SOCKS5 CONNECT (no auth).
+func dialSocks5(socksAddr, target string, timeout time.Duration) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", socksAddr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	resp := make([]byte, 2)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if resp[0] != 0x05 || resp[1] != 0x00 {
+		conn.Close()
+		return nil, fmt.Errorf("socks5: auth rejected")
+	}
+
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		conn.Close()
+		return nil, fmt.Errorf("socks5: bad port %q", portStr)
+	}
+
+	req := []byte{0x05, 0x01, 0x00}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			req = append(req, 0x01)
+			req = append(req, ip4...)
+		} else {
+			req = append(req, 0x04)
+			req = append(req, ip.To16()...)
+		}
+	} else {
+		if len(host) > 255 {
+			conn.Close()
+			return nil, fmt.Errorf("socks5: host too long")
+		}
+		req = append(req, 0x03, byte(len(host)))
+		req = append(req, host...)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := conn.Write(req); err != nil {
+		conn.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReader(conn)
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(br, hdr); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		conn.Close()
+		return nil, fmt.Errorf("socks5: connect failed (rep=%d)", hdr[1])
+	}
+	switch hdr[3] {
+	case 0x01:
+		_, _ = io.CopyN(io.Discard, br, 4+2)
+	case 0x04:
+		_, _ = io.CopyN(io.Discard, br, 16+2)
+	case 0x03:
+		l, err := br.ReadByte()
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		_, _ = io.CopyN(io.Discard, br, int64(l)+2)
+	default:
+		conn.Close()
+		return nil, fmt.Errorf("socks5: bad atyp %d", hdr[3])
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+func smuxConfig() *smux.Config {
+	cfg := smux.DefaultConfig()
+	cfg.Version = 2
+	cfg.KeepAliveInterval = 20 * time.Second
+	cfg.KeepAliveTimeout = 60 * time.Second
+	cfg.MaxStreamBuffer = 256 * 1024
+	cfg.MaxReceiveBuffer = 4 * 1024 * 1024
+	return cfg
+}

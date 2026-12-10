@@ -1,0 +1,8 @@
+bin/
+dist/
+*.test
+*.out
+.idea/
+.vscode/
+.DS_Store
+conf/*.local.toml

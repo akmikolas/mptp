@@ -1,0 +1,13 @@
+# Manual pipeline only: the home GitLab runner may not have the Go image cached.
+# Run "Build & test" manually from CI/CD > Pipelines > Run pipeline when wanted.
+stages:
+  - test
+
+build-and-test:
+  stage: test
+  image: golang:1.26
+  script:
+    - go vet ./...
+    - go test ./...
+    - make build
+  when: manual

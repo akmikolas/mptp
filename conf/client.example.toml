@@ -1,0 +1,26 @@
+# mptp client example (home bridge side)
+#
+# The bridge opens pool_size channel connections to the relay. Each channel is
+# dialed through the local Xray REALITY SOCKS5 entry, so the wire traffic looks
+# like ordinary HTTPS to a CDN.
+server_addr = "203.0.113.10:19201"
+token = "change-me-to-a-long-random-string"
+
+# Local Xray REALITY SOCKS5 listener (recommended). Leave empty to connect
+# directly (only useful for LAN/testing).
+socks5 = "127.0.0.1:11081"
+
+# Keep several channels: each one is an independent TLS flow, and the relay
+# only keeps the ones whose probe throughput is good.
+pool_size = 8
+reconnect_backoff_ms = 500
+dial_timeout_seconds = 10
+
+# Declare every local service exactly as the server names its listener.
+[[proxies]]
+name = "pve"
+local = "192.168.1.134:8006"
+
+[[proxies]]
+name = "ragflow"
+local = "192.168.1.141:80"

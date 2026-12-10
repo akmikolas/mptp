@@ -1,0 +1,114 @@
+# mptp
+
+多路隧道代理：在家庭网络和公网中继之间维持**多条加密隧道**，用**实测吞吐**筛选出快路径，
+只把业务流量转发到快通道上。
+
+> 解决的实际问题：家宽出口对"可识别的加密长连接"会随机限速（约 60% 的 TCP 流被压到 2–3 Mbps，
+> 40% 能跑满）。frp 只维持一条长连接，一旦抽中慢流就永久卡住；
+> mptp 通过"多通道 + 探测选路"把可用带宽恢复到接近线路上限。
+
+## 架构
+
+```
+用户/nginx ──► mptp server (HK)                        mptp client (home)
+                │  listener: 127.0.0.1:19200               │
+                │      │ 选一条"快"通道                    │
+                │      ▼                                    │
+                │  channel pool: [REALITY 加密 TCP] x N ◄──┼── 通过本地 Xray SOCKS5
+                │      │ smux 多路复用                      │   并发建立 N 条通道
+                │      ▼                                    │
+                └──► OPEN <proxy-name> ───────────────────► 连接本地服务
+                                                             192.168.1.x:port
+```
+
+- **通道**：每条通道是一条经过 Xray REALITY 的独立 TCP 连接，带有独立"抽签"；
+- **探测**：通道建立时，server 让 client 回环 `probe_bytes` 字节并计时，
+  低于 `probe_threshold_mbps` 的通道**立即丢弃**，client 自动重建（重新抽签）；
+- **复用**：通道通过后包在 smux 会话里，每条业务连接是一个 smux stream；
+- **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
+  server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
+
+## 构建
+
+```bash
+make build          # 产出 bin/mptp（静态编译）
+make vet test
+```
+
+## 快速开始
+
+1. 在家里机器启动 Xray 客户端，暴露本地 SOCKS5（例如 `127.0.0.1:11081`），
+   通过 REALITY 连接 HK 的入站；
+2. HK：
+
+   ```bash
+   mptp server -c /etc/mptp/server.toml
+   ```
+
+3. 家里：
+
+   ```bash
+   mptp client -c /etc/mptp/client.toml
+   ```
+
+4. 验证：
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19200/  # server 侧
+   mptp check -c /etc/mptp/server.toml
+   ```
+
+## 配置
+
+见 `conf/server.example.toml`、`conf/client.example.toml`。
+
+| 服务端 | 说明 |
+|---|---|
+| `channel_listen` | 通道监听地址（**不要公网开放**，只允许 relay 本机来源） |
+| `token` | 通道认证 token（HMAC 握手） |
+| `pool_size` | 期望维持的快通道数量（建议 ≥ 并发连接数/4） |
+| `probe_bytes` / `probe_threshold_mbps` | 探测大小与快通道阈值 |
+| `queue_timeout_seconds` | 无快通道时用户连接排队时长 |
+| `[[listeners]]` | nginx upstream 指向的本地端口 → 名字 |
+
+| 客户端 | 说明 |
+|---|---|
+| `server_addr` | server 通道地址 |
+| `socks5` | 本地 Xray SOCKS5（空 = 直连，仅测试用） |
+| `pool_size` | 并发通道数 |
+| `[[proxies]]` | 名字必须与 server 的 listener 一一对应 |
+
+## 协议 v1
+
+```
+magic "MPTP" (4) | version (1) | type (1) | payload len (4, LE) | payload
+```
+
+| 帧 | 方向 | 说明 |
+|---|---|---|
+| `HELLO` | client→server | `nonce(16) || HMAC-SHA256(token, nonce)(32)` |
+| `HELLO_OK` / `AUTH_ERR` | server→client | 认证结果 |
+| `PROBE` | server→client | `uint32 n`，要求回环 n 字节 |
+| `PROBE_ACK` | client→server | n 字节数据 |
+
+探测通过后，该 TCP 连接升级为 smux 会话；每个业务连接是一个 smux stream，
+stream 首行是 `OPEN <proxy-name>`，client 回复 `OK` 或 `ERR <reason>`，随后为原始字节流。
+
+## 设计原则
+
+- **不自己实现加密**：外层用 Xray REALITY（伪装成普通 HTTPS），本项目只做多路选路；
+- **v1 只做 TCP**：现有隧道全部是 TCP；UDP 预留扩展位，实测裸 UDP 上行未被限速，但暂无需求；
+- **不做开放代理**：server 只能请求 client 已声明的 proxy 名字；通道端口不应暴露公网；
+- **frp 保留**：作为 OOB 与回滚通道。
+
+## 与 frp 的关系
+
+mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配置"的思路，
+但补上了 frp 缺失的能力：**按实测吞吐选路**（frp 的 work conn 池是 FIFO，健康检查只看连通性）。
+
+详见 `docs/` 下的分析（待补充）。
+
+## 状态
+
+P1（MVP）：单/多 listener、通道池、吞吐探测、smux 复用、TOML 配置、静态二进制。
+后续：Prometheus 指标、平滑重载、mTLS、UDP（按需）。

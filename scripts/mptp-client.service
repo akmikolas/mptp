@@ -1,0 +1,18 @@
+[Unit]
+Description=mptp client (multi-path tunnel bridge)
+Documentation=https://github.com/akmikolas/mptp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mptp client -c /etc/mptp/client.toml
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
