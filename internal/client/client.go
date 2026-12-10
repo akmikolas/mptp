@@ -116,15 +116,23 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 		return fmt.Errorf("auth rejected: %s", strings.TrimSpace(string(payload)))
 	}
 
-	// Wait for the server's throughput probe and echo it back in chunks.
-	typ, payload, err = protocol.ReadFrame(conn)
+	// The relay follows HELLO_OK with a PING and a PROBE, sent back to back.
+	// The PING is answered with a PONG carrying the same payload so the
+	// relay can measure this channel's round-trip time; because the relay
+	// does not wait for the PONG before sending the PROBE, answering the
+	// ping must not cost the handshake an extra RTT.
+	//
+	// Refresh the deadline first: the auth reply may have eaten a good part
+	// of the handshake budget and the ping/probe frames are still in flight.
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	n, pings, err := readHandshake(conn)
 	if err != nil {
-		return fmt.Errorf("probe: %w", err)
+		return err
 	}
-	if typ != protocol.TypeProbe || len(payload) != 4 {
-		return fmt.Errorf("unexpected frame %d during probe", typ)
+	if pings > 0 {
+		c.log.Debug("handshake ping answered", "worker", id, "pings", pings)
 	}
-	n := int(binary.LittleEndian.Uint32(payload))
+
 	chunk := protocol.ProbeChunkSize
 	// The relay must send a size the bridge can echo in whole chunks. Accept
 	// only an already normalized value so that both sides agree on the
@@ -155,38 +163,105 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 	}
 }
 
+// readHandshake consumes the frames the relay sends after HELLO_OK and
+// returns the size of the throughput probe together with the number of pings
+// that were answered.
+//
+// Every PING is echoed with a PONG carrying the identical payload: the relay
+// uses the nonce to match the answer to its ping, and the time it takes for
+// the PONG to come back is the round-trip time of this channel. A relay that
+// does not send a PING (older version) is still fine, the PROBE frame is
+// then simply the first frame that arrives.
+func readHandshake(conn net.Conn) (probeSize, pings int, err error) {
+	for {
+		typ, payload, readErr := protocol.ReadFrame(conn)
+		if readErr != nil {
+			return 0, pings, fmt.Errorf("handshake: %w", readErr)
+		}
+		switch typ {
+		case protocol.TypePing:
+			// Echo the payload unchanged; the relay owns the nonce format.
+			if err := protocol.WriteFrame(conn, protocol.TypePong, payload); err != nil {
+				return 0, pings, fmt.Errorf("pong: %w", err)
+			}
+			pings++
+		case protocol.TypeProbe:
+			if len(payload) != 4 {
+				return 0, pings, fmt.Errorf("bad probe frame: %d bytes", len(payload))
+			}
+			return int(binary.LittleEndian.Uint32(payload)), pings, nil
+		default:
+			return 0, pings, fmt.Errorf("unexpected frame %d during handshake", typ)
+		}
+	}
+}
+
+// handleStream serves one relay command stream.
+//
+// The relay may push several commands back to back on the same stream (a
+// re-check sends "PING" and then "PROBE <n>"), so the commands are read in a
+// loop instead of one line per stream.
+//
+// All reads of this stream go through a single bufio.Reader: the reader may
+// already have buffered bytes that the relay sent after the command line,
+// and a second reader would drop them, which would shift the probe bytes or
+// the first bytes of a tunneled connection.
 func (c *Client) handleStream(stream *smux.Stream) {
 	defer stream.Close()
 	br := bufio.NewReader(stream)
-	line, err := br.ReadString('\n')
-	if err != nil {
-		return
-	}
-	fields := strings.Fields(line)
-	if len(fields) == 2 && fields[0] == "PROBE" {
-		// Re-probe request from the relay: echo n bytes in 256KB chunks.
-		n, err := strconv.Atoi(fields[1])
-		if err != nil || n <= 0 || n > protocol.MaxPayload {
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
 			return
 		}
-		data := bytes.Repeat([]byte{'P'}, protocol.ProbeChunkSize)
-		for sent := 0; sent < n; {
-			k := len(data)
-			if rem := n - sent; rem < k {
-				k = rem
-			}
-			if _, err := stream.Write(data[:k]); err != nil {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) == 1 && fields[0] == "PING":
+			// Latency probe: answer it and keep the stream open, the relay
+			// sends more commands on it.
+			if _, err := fmt.Fprint(stream, "PONG\n"); err != nil {
 				return
 			}
-			sent += k
+		case len(fields) == 2 && fields[0] == "PROBE":
+			// Re-probe request from the relay: echo n bytes in 256KB chunks.
+			c.echoProbe(stream, fields[1])
+			return
+		case len(fields) == 2 && fields[0] == "OPEN":
+			c.openProxy(stream, br, fields[1])
+			return
+		default:
+			_, _ = fmt.Fprint(stream, "ERR bad request\n")
+			return
 		}
+	}
+}
+
+// echoProbe answers a re-probe request by sending n filler bytes back on the
+// stream; the relay measures the tail rate of those bytes.
+func (c *Client) echoProbe(stream *smux.Stream, arg string) {
+	n, err := strconv.Atoi(arg)
+	if err != nil || n <= 0 || n > protocol.MaxPayload {
 		return
 	}
-	if len(fields) != 2 || fields[0] != "OPEN" {
-		_, _ = fmt.Fprint(stream, "ERR bad request\n")
-		return
+	data := bytes.Repeat([]byte{'P'}, protocol.ProbeChunkSize)
+	for sent := 0; sent < n; {
+		k := len(data)
+		if rem := n - sent; rem < k {
+			k = rem
+		}
+		if _, err := stream.Write(data[:k]); err != nil {
+			return
+		}
+		sent += k
 	}
-	name := fields[1]
+}
+
+// openProxy dials the declared local service and pipes the stream to it.
+//
+// The reader is the stream's single bufio.Reader, not a fresh one: it may
+// still hold bytes that the relay sent right after the OPEN line, and those
+// bytes belong to the tunneled connection.
+func (c *Client) openProxy(stream *smux.Stream, br *bufio.Reader, name string) {
 	target, ok := c.proxies[name]
 	if !ok {
 		c.log.Warn("unknown proxy requested", "proxy", name)

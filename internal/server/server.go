@@ -8,7 +8,9 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -40,9 +42,19 @@ var ErrNoChannel = errors.New("mptp: no healthy channel available")
 // session. The connection has to be closed instead.
 var errProbeQuickReject = errors.New("mptp: probe rejected on first chunk")
 
+// errBadPong marks a latency answer that does not belong to the ping the
+// relay sent: a pong with a foreign payload, or a stream command that was
+// not answered with "PONG". The channel is dropped in that case, the relay
+// cannot tell whether the stream is still in sync.
+var errBadPong = errors.New("mptp: bad pong")
+
 const (
 	channelHandshakeTimeout = 10 * time.Second
-	pickPollInterval        = 20 * time.Millisecond
+
+	// pingNonceLen is the length of the random payload carried by a PING
+	// frame. The bridge has to echo it verbatim, which lets the relay tell
+	// the answer to its own ping apart from a stale or forged one.
+	pingNonceLen = 8
 )
 
 // Channel is one accepted bridge connection carrying an smux session.
@@ -51,6 +63,7 @@ type Channel struct {
 	conn  net.Conn
 	sess  *smux.Session
 	rates atomic.Uint64 // math.Float64bits of the last measured Mbps
+	rtt   atomic.Int64  // last measured round-trip time in nanoseconds
 
 	streams atomic.Int32
 	closed  atomic.Bool
@@ -63,6 +76,16 @@ func (c *Channel) SetRateMbps(v float64) { c.rates.Store(math.Float64bits(v)) }
 // RateMbps returns the last measured throughput.
 func (c *Channel) RateMbps() float64 { return math.Float64frombits(c.rates.Load()) }
 
+// SetRTT stores the last measured round-trip time.
+func (c *Channel) SetRTT(d time.Duration) { c.rtt.Store(int64(d)) }
+
+// RTT returns the last measured round-trip time.
+//
+// Zero means "never measured"; pickScore substitutes fallbackRTT for it, so
+// an unmeasured channel is still usable, it is just scored with a
+// conservative latency.
+func (c *Channel) RTT() time.Duration { return time.Duration(c.rtt.Load()) }
+
 // Server is the relay.
 type Server struct {
 	cfg *config.Server
@@ -72,6 +95,11 @@ type Server struct {
 	mu        sync.Mutex
 	chans     []*Channel
 	listeners []net.Listener
+
+	// notify is closed and replaced whenever the channel set changes.
+	// pick() waits on it instead of polling, so a channel that shows up is
+	// used immediately instead of up to one poll interval later.
+	notify chan struct{}
 
 	// probeMu serializes throughput probes so concurrent channels do not
 	// compete for the same uplink (which would make every channel look slow).
@@ -90,7 +118,7 @@ type Server struct {
 // New creates a Server.
 func New(cfg *config.Server, log *slog.Logger) *Server {
 	cfg.ApplyDefaults()
-	s := &Server{cfg: cfg, log: log}
+	s := &Server{cfg: cfg, log: log, notify: make(chan struct{})}
 	s.m = metrics.New(s.snapshot)
 	s.channelAccepted = s.m.Counter("mptp_channel_accepted_total")
 	s.channelSlowDropped = s.m.Counter("mptp_channel_slow_dropped_total")
@@ -198,7 +226,7 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	rateMbps, err := s.probe(conn)
+	rateMbps, rtt, err := s.probe(conn)
 	if err != nil {
 		if errors.Is(err, errProbeQuickReject) {
 			s.channelSlowDropped.Add(1)
@@ -225,6 +253,13 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	}
 	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess}
 	ch.SetRateMbps(rateMbps)
+	if rtt <= 0 {
+		// The bridge did not answer the ping, so the round-trip time is
+		// unknown. The channel is still good, it is just scored with the
+		// conservative fallback instead of a measured value.
+		rtt = fallbackRTT
+	}
+	ch.SetRTT(rtt)
 	s.addChannel(ch)
 	s.channelAccepted.Add(1)
 	s.log.Info("channel accepted", "id", ch.id, "peer", remote,
@@ -243,7 +278,13 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 // probe_bytes in 256KB chunks. Only the tail half is measured so that TCP
 // slow start does not make every channel look slow. Slow channels are
 // rejected as soon as the first chunk takes longer than quick_reject_ms.
-func (s *Server) probe(conn net.Conn) (float64, error) {
+//
+// The probe also measures the round-trip time of the channel. A PING frame
+// carrying a random nonce is written right before the PROBE frame, and both
+// frames go out back to back, so the PONG costs no extra round trip. A
+// bridge that does not answer the PING is not an error: the returned RTT is
+// then zero and the caller falls back to fallbackRTT.
+func (s *Server) probe(conn net.Conn) (float64, time.Duration, error) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 
@@ -251,41 +292,81 @@ func (s *Server) probe(conn net.Conn) (float64, error) {
 	chunk := protocol.ProbeChunkSize
 	hdr := make([]byte, 4)
 	binary.LittleEndian.PutUint32(hdr, uint32(n))
+
+	// One deadline covers both writes and the whole read-back.
+	if err := conn.SetDeadline(time.Now().Add(s.cfg.ProbeTimeout())); err != nil {
+		return 0, 0, err
+	}
+
+	nonce := make([]byte, pingNonceLen)
+	if _, err := rand.Read(nonce); err != nil {
+		return 0, 0, err
+	}
+	pingAt := time.Now()
+	if err := protocol.WriteFrame(conn, protocol.TypePing, nonce); err != nil {
+		return 0, 0, err
+	}
+
+	// The chunk timing starts when the PROBE is written, exactly as it did
+	// before the ping was added, so quick_reject_ms keeps its meaning.
 	start := time.Now()
 	if err := protocol.WriteFrame(conn, protocol.TypeProbe, hdr); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	if err := conn.SetDeadline(start.Add(s.cfg.ProbeTimeout())); err != nil {
-		return 0, err
-	}
+
+	var rtt time.Duration
 	arrivals := make([]time.Time, 0, chunks)
-	for i := 0; i < chunks; i++ {
+	// The loop counts the chunks that arrived, not the frames that were
+	// read: a pong may be interleaved with them and must not eat a chunk
+	// slot.
+	for len(arrivals) < chunks {
 		typ, payload, err := protocol.ReadFrame(conn)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		if typ != protocol.TypeProbeAck || len(payload) != chunk {
-			return 0, fmt.Errorf("unexpected probe reply (type=%d len=%d)", typ, len(payload))
+		if typ == protocol.TypePong {
+			if !bytes.Equal(payload, nonce) {
+				// The answer does not belong to our ping: the stream is
+				// out of sync and cannot be trusted any more.
+				return 0, 0, fmt.Errorf("%w: payload does not match the ping nonce", errBadPong)
+			}
+			if len(arrivals) == 0 {
+				// Only a pong that arrives before the first chunk is a
+				// round-trip measurement. A late pong would measure the
+				// probe instead of the round trip.
+				rtt = time.Since(pingAt)
+			}
+			continue
+		}
+		if typ != protocol.TypeProbeAck && typ != protocol.TypeProbe {
+			return 0, 0, fmt.Errorf("unexpected probe reply (type=%d len=%d)", typ, len(payload))
+		}
+		if len(payload) != chunk {
+			return 0, 0, fmt.Errorf("unexpected probe reply (type=%d len=%d)", typ, len(payload))
 		}
 		arrivals = append(arrivals, time.Now())
-		if i == 0 {
+		if len(arrivals) == 1 {
 			first := arrivals[0].Sub(start).Seconds()
 			if first > s.cfg.QuickReject().Seconds() {
 				// Clearly too slow: stop reading and drop the channel. We must
 				// not fall through to the smux upgrade, because the bridge is
 				// still sending the remaining probe chunks and those bytes
 				// would be parsed as smux frames.
-				return 0, fmt.Errorf("%w: first chunk took %.0fms (limit %dms)",
+				return 0, 0, fmt.Errorf("%w: first chunk took %.0fms (limit %dms)",
 					errProbeQuickReject, first*1000, s.cfg.QuickRejectMS)
 			}
 		}
 	}
-	return tailRate(arrivals, chunk), nil
+	return tailRate(arrivals, chunk), rtt, nil
 }
 
 // tailRate computes the throughput of the second half of the probe.
 func tailRate(arrivals []time.Time, chunk int) float64 {
 	chunks := len(arrivals)
+	if chunks < 2 {
+		// A tail needs at least two samples.
+		return 0
+	}
 	mid := chunks / 2
 	tailBytes := float64((chunks - mid) * chunk)
 	tailElapsed := arrivals[chunks-1].Sub(arrivals[mid-1]).Seconds()
@@ -298,6 +379,7 @@ func tailRate(arrivals []time.Time, chunk int) float64 {
 func (s *Server) addChannel(ch *Channel) {
 	s.mu.Lock()
 	s.chans = append(s.chans, ch)
+	s.broadcastLocked()
 	s.mu.Unlock()
 }
 
@@ -311,17 +393,31 @@ func (s *Server) removeChannel(ch *Channel) {
 		}
 	}
 	s.chans = out
+	s.broadcastLocked()
 }
 
 func (s *Server) closeAllChannels() {
 	s.mu.Lock()
 	chans := append([]*Channel(nil), s.chans...)
 	s.chans = nil
+	s.broadcastLocked()
 	s.mu.Unlock()
 	for _, ch := range chans {
 		ch.closed.Store(true)
 		_ = ch.sess.Close()
 	}
+}
+
+// broadcastLocked wakes up every goroutine waiting in pick().
+//
+// The current notify channel is closed and replaced: waiters that already
+// captured the old channel see the close and rescan the pool, waiters that
+// start later capture the fresh channel. The caller must hold s.mu, so the
+// wakeup can never be lost: a change that happens after a waiter released
+// the lock closes exactly the channel that waiter is waiting on.
+func (s *Server) broadcastLocked() {
+	close(s.notify)
+	s.notify = make(chan struct{})
 }
 
 func (s *Server) poolSize() int {
@@ -345,34 +441,6 @@ func (s *Server) dropChannel(ch *Channel, reason string) {
 	s.removeChannel(ch)
 	_ = ch.sess.Close()
 	s.log.Warn("channel dropped", "id", ch.id, "reason", reason, "pool", s.poolSize())
-}
-
-// pick returns the least-loaded healthy channel, waiting up to timeout.
-func (s *Server) pick(timeout time.Duration) (*Channel, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		s.mu.Lock()
-		var best *Channel
-		bestN := int32(1<<31 - 1)
-		for _, ch := range s.chans {
-			if ch.closed.Load() || ch.probing.Load() {
-				continue
-			}
-			n := ch.streams.Load()
-			if n < bestN {
-				best, bestN = ch, n
-			}
-		}
-		s.mu.Unlock()
-		if best != nil {
-			best.streams.Add(1)
-			return best, nil
-		}
-		if time.Now().After(deadline) {
-			return nil, ErrNoChannel
-		}
-		time.Sleep(pickPollInterval)
-	}
 }
 
 // ---------------------------------------------------------------- re-probe
@@ -406,13 +474,16 @@ func (s *Server) reprobeAll() {
 		if !ch.probing.CompareAndSwap(false, true) {
 			continue
 		}
-		rate, err := s.reprobe(ch)
+		rate, rtt, err := s.reprobe(ch)
 		ch.probing.Store(false)
 		if err != nil {
 			s.dropChannel(ch, "reprobe error: "+err.Error())
 			continue
 		}
 		ch.SetRateMbps(rate)
+		if rtt > 0 {
+			ch.SetRTT(rtt)
+		}
 		if rate < s.cfg.ProbeThresholdMbps {
 			s.channelReprobeBad.Add(1)
 			s.dropChannel(ch, fmt.Sprintf("degraded to %.1f Mbps", rate))
@@ -425,7 +496,14 @@ func (s *Server) reprobeAll() {
 
 // reprobe measures an existing channel through a dedicated smux stream. The
 // bridge answers "PROBE <n>" on a stream by echoing n bytes.
-func (s *Server) reprobe(ch *Channel) (float64, error) {
+//
+// The re-check also refreshes the round-trip time: a "PING" command is sent
+// first and the bridge answers it with "PONG" on the same stream. The
+// command line and the echoed bytes share one stream, so the whole exchange
+// has to be read through a single bufio.Reader - a second reader would drop
+// whatever the first one already buffered and the probe length would be
+// read from the wrong offset.
+func (s *Server) reprobe(ch *Channel) (float64, time.Duration, error) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 
@@ -433,22 +511,39 @@ func (s *Server) reprobe(ch *Channel) (float64, error) {
 	chunk := protocol.ProbeChunkSize
 	stream, err := ch.sess.OpenStream()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(s.cfg.ProbeTimeout()))
-	if _, err := fmt.Fprintf(stream, "PROBE %d\n", n); err != nil {
-		return 0, err
+
+	br := bufio.NewReader(stream)
+
+	pingAt := time.Now()
+	if _, err := fmt.Fprint(stream, "PING\n"); err != nil {
+		return 0, 0, err
 	}
+	if _, err := fmt.Fprintf(stream, "PROBE %d\n", n); err != nil {
+		return 0, 0, err
+	}
+
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return 0, 0, err
+	}
+	if strings.TrimSpace(line) != "PONG" {
+		return 0, 0, fmt.Errorf("%w: unexpected reply %q", errBadPong, strings.TrimSpace(line))
+	}
+	rtt := time.Since(pingAt)
+
 	buf := make([]byte, chunk)
 	arrivals := make([]time.Time, 0, chunks)
 	for i := 0; i < chunks; i++ {
-		if _, err := io.ReadFull(stream, buf); err != nil {
-			return 0, err
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return 0, 0, err
 		}
 		arrivals = append(arrivals, time.Now())
 	}
-	return tailRate(arrivals, chunk), nil
+	return tailRate(arrivals, chunk), rtt, nil
 }
 
 // ---------------------------------------------------------------- listeners
@@ -522,10 +617,21 @@ func (s *Server) snapshot() []metrics.Sample {
 		}
 		healthy++
 		streams += int64(ch.streams.Load())
+		labels := fmt.Sprintf(`id="%d"`, ch.id)
 		samples = append(samples, metrics.Sample{
 			Name:   "mptp_channel_rate_mbps",
-			Labels: fmt.Sprintf(`id="%d"`, ch.id),
+			Labels: labels,
 			Value:  ch.RateMbps(),
+		})
+		samples = append(samples, metrics.Sample{
+			Name:   "mptp_channel_rtt_ms",
+			Labels: labels,
+			Value:  float64(ch.RTT()) / float64(time.Millisecond),
+		})
+		samples = append(samples, metrics.Sample{
+			Name:   "mptp_channel_streams",
+			Labels: labels,
+			Value:  float64(ch.streams.Load()),
 		})
 	}
 	samples = append(samples,

@@ -85,6 +85,12 @@ func (r *Registry) render(w http.ResponseWriter) {
 	snapshot := r.snapshot
 	r.mu.Unlock()
 
+	// A metric name may only appear once in the exposition format. The
+	// counters and gauges registered at startup own their names, so a
+	// dynamic sample with the same name is dropped rather than producing a
+	// second, conflicting family.
+	emitted := make(map[string]bool, len(counters)+len(gauges))
+
 	names := make([]string, 0, len(counters))
 	for k := range counters {
 		names = append(names, k)
@@ -92,6 +98,7 @@ func (r *Registry) render(w http.ResponseWriter) {
 	sort.Strings(names)
 	for _, k := range names {
 		fmt.Fprintf(w, "# TYPE %s counter\n%s %d\n", k, k, counters[k])
+		emitted[k] = true
 	}
 
 	names = names[:0]
@@ -101,6 +108,7 @@ func (r *Registry) render(w http.ResponseWriter) {
 	sort.Strings(names)
 	for _, k := range names {
 		fmt.Fprintf(w, "# TYPE %s gauge\n%s %d\n", k, k, gauges[k])
+		emitted[k] = true
 	}
 
 	fmt.Fprintf(w, "# TYPE mptp_uptime_seconds gauge\nmptp_uptime_seconds %.0f\n", time.Since(r.start).Seconds())
@@ -113,7 +121,17 @@ func (r *Registry) render(w http.ResponseWriter) {
 			}
 			return samples[i].Labels < samples[j].Labels
 		})
+		// Dynamic samples are gauges, and each family needs its own TYPE
+		// header before its samples.
+		family := ""
 		for _, s := range samples {
+			if emitted[s.Name] {
+				continue
+			}
+			if s.Name != family {
+				fmt.Fprintf(w, "# TYPE %s gauge\n", s.Name)
+				family = s.Name
+			}
 			if s.Labels != "" {
 				fmt.Fprintf(w, "%s{%s} %g\n", s.Name, s.Labels, s.Value)
 			} else {

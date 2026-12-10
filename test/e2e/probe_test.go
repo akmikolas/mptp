@@ -171,6 +171,23 @@ func TestSlowFirstChunkDropsChannel(t *testing.T) {
 		t.Fatalf("auth reply type = %d, want %d", typ, protocol.TypeHelloOK)
 	}
 
+	// The relay measures this channel's round-trip time before it probes the
+	// throughput, so it sends a PING first and expects a PONG with the very
+	// same payload. Answer it, then the PROBE frame follows.
+	typ, pingPayload, err := protocol.ReadFrame(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ != protocol.TypePing {
+		t.Fatalf("expected PING, got type %d", typ)
+	}
+	if len(pingPayload) == 0 {
+		t.Fatal("relay sent an empty PING payload")
+	}
+	if err := protocol.WriteFrame(conn, protocol.TypePong, pingPayload); err != nil {
+		t.Fatalf("write pong: %v", err)
+	}
+
 	typ, payload, err := protocol.ReadFrame(conn)
 	if err != nil {
 		t.Fatal(err)

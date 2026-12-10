@@ -36,6 +36,13 @@ type Server struct {
 	QuickRejectMS          int        `toml:"quick_reject_ms"`
 	MetricsListen          string     `toml:"metrics_listen"`
 	Listeners              []Listener `toml:"listeners"`
+
+	// ReprobeDisabled turns the periodic re-probe off. It exists because
+	// "reprobe_interval_seconds = 0" and "the key is absent" mean different
+	// things (disabled versus default), and a plain int cannot tell them
+	// apart once the defaults have been applied. The loader sets this flag
+	// when the file explicitly asks for 0.
+	ReprobeDisabled bool `toml:"-"`
 }
 
 // Client is the home-side configuration.
@@ -70,7 +77,9 @@ func (c *Server) ApplyDefaults() {
 	if c.QueueTimeoutSeconds <= 0 {
 		c.QueueTimeoutSeconds = 3
 	}
-	if c.ReprobeIntervalSeconds <= 0 {
+	// A zero interval means "no periodic re-probe" when the file asked for it
+	// explicitly, so the default must not overwrite that request.
+	if c.ReprobeIntervalSeconds <= 0 && !c.ReprobeDisabled {
 		c.ReprobeIntervalSeconds = 60
 	}
 	if c.QuickRejectMS <= 0 {
@@ -150,8 +159,23 @@ func (c *Client) validate() error {
 // LoadServer reads, defaults and validates a server config file.
 func LoadServer(path string) (*Server, error) {
 	var c Server
-	if _, err := toml.DecodeFile(path, &c); err != nil {
+	md, err := toml.DecodeFile(path, &c)
+	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	// "reprobe_interval_seconds = 0" disables the periodic re-probe, while an
+	// absent key keeps the default. The two are only distinguishable through
+	// the decoded metadata, so it has to be inspected before ApplyDefaults
+	// fills the default in.
+	if md.IsDefined("reprobe_interval_seconds") {
+		if c.ReprobeIntervalSeconds < 0 {
+			return nil, fmt.Errorf(
+				"server.reprobe_interval_seconds must be >= 0 (0 disables re-probing), got %d",
+				c.ReprobeIntervalSeconds)
+		}
+		if c.ReprobeIntervalSeconds == 0 {
+			c.ReprobeDisabled = true
+		}
 	}
 	c.ApplyDefaults()
 	if err := c.validate(); err != nil {
@@ -187,6 +211,9 @@ func (c *Server) QueueTimeout() time.Duration {
 	return time.Duration(c.QueueTimeoutSeconds) * time.Second
 }
 func (c *Server) ReprobeInterval() time.Duration {
+	if c.ReprobeDisabled {
+		return 0
+	}
 	return time.Duration(c.ReprobeIntervalSeconds) * time.Second
 }
 func (c *Server) QuickReject() time.Duration {

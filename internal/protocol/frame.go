@@ -38,6 +38,8 @@ const (
 	TypeAuthErr  byte = 3 // server -> client: reason
 	TypeProbe    byte = 4 // server -> client: uint32 n
 	TypeProbeAck byte = 5 // client -> server: n bytes
+	TypePing     byte = 6 // server -> client: 8-byte random nonce
+	TypePong     byte = 7 // client -> server: echoes the PING payload verbatim
 )
 
 // NormalizeProbeSize clamps a requested probe size to the only shape the

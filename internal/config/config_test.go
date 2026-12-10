@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/akmikolas/mptp/internal/protocol"
 )
@@ -77,5 +78,50 @@ func TestLoadServerDefaultProbeBytes(t *testing.T) {
 	}
 	if normalized, _ := protocol.NormalizeProbeSize(cfg.ProbeBytes); normalized != cfg.ProbeBytes {
 		t.Fatalf("default ProbeBytes = %d is not a valid probe size", cfg.ProbeBytes)
+	}
+}
+
+// "reprobe_interval_seconds = 0" must switch the periodic re-probe off,
+// while an absent key must keep the default. The two cases are only
+// distinguishable through the decoded metadata, because a plain int cannot
+// tell an explicit zero from an unset value once defaults are applied.
+func TestLoadServerReprobeInterval(t *testing.T) {
+	cases := []struct {
+		name         string
+		body         string
+		wantInterval time.Duration
+		wantDisabled bool
+	}{
+		{"absent", "", 60 * time.Second, false},
+		{"explicit_zero", "reprobe_interval_seconds = 0\n", 0, true},
+		{"explicit_positive", "reprobe_interval_seconds = 15\n", 15 * time.Second, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeServerConfig(t, serverConfigBody(tc.body))
+			cfg, err := LoadServer(path)
+			if err != nil {
+				t.Fatalf("LoadServer = %v, want success", err)
+			}
+			if got := cfg.ReprobeInterval(); got != tc.wantInterval {
+				t.Fatalf("ReprobeInterval = %v, want %v", got, tc.wantInterval)
+			}
+			if cfg.ReprobeDisabled != tc.wantDisabled {
+				t.Fatalf("ReprobeDisabled = %v, want %v", cfg.ReprobeDisabled, tc.wantDisabled)
+			}
+		})
+	}
+}
+
+// A negative interval is meaningless and must be rejected instead of being
+// silently turned into the default.
+func TestLoadServerRejectsNegativeReprobeInterval(t *testing.T) {
+	path := writeServerConfig(t, serverConfigBody("reprobe_interval_seconds = -5\n"))
+	_, err := LoadServer(path)
+	if err == nil {
+		t.Fatal("LoadServer accepted a negative re-probe interval")
+	}
+	if !strings.Contains(err.Error(), "reprobe_interval_seconds") {
+		t.Fatalf("error %q does not mention reprobe_interval_seconds", err)
 	}
 }
