@@ -47,6 +47,9 @@ make build          # 产出 bin/mptp（静态编译）
 make vet test
 ```
 
+版本号在链接期注入（`-X`），源码里的 `internal/version/version.go` 只是兜底默认值，
+所以**必须**是 `var` 而不是 `const`。
+
 ## 快速开始
 
 1. 在家里机器启动 Xray 客户端，暴露本地 SOCKS5（例如 `127.0.0.1:11081`），
@@ -176,4 +179,24 @@ mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配�
 - **P1（已完成）**：单二进制、通道池、吞吐探测、smux 复用、声明式配置、静态编译；
 - **P2（已完成）**：Prometheus 指标、周期复检 + 慢通道 drain、快速拒绝预热优化、
   客户端探测应答、错峰启动、e2e 覆盖指标与复检；
-- **P3（待做）**：goreleaser 发布、平滑重载（SIGHUP）、可选 mTLS、24h 浸泡测试、灰度上生产。
+- **P3（进行中）**：
+  - ✅ **RTT 测量**：握手期用 `PING`/`PONG` 测每条通道的往返时延，复检时刷新；
+  - ✅ **带宽/时延感知选路**：按预计完成时间打分选通道，事件唤醒代替 20ms 轮询；
+  - ✅ **goreleaser 发布**：多架构产物 + checksum + GitLab Release，见 `docs/RELEASE.md`；
+  - ⬜ 平滑重载（SIGHUP）：改阈值/加 listener 不重启（改 listener 目前要重启）；
+  - ⬜ 可选 mTLS：外层已是 REALITY，收益有限，优先级低；
+  - ⬜ 24h 浸泡测试、灰度上生产；
+- **P4（规划）**：**单条业务流跨多条通道做条带化（striping）**。
+  现在一条业务连接只走一条通道，所以单流上限就是那条通道的速率（实测 60 Mbps），
+  而多流并发才能吃到上行总带宽（实测 76 Mbps）。把单条流按块拆到多条通道上，
+  是剩下的最大带宽空间；代价是协议要加一层分片/重组，且中途断链难以续传。
+
+## 发布
+
+```bash
+make release-goreleaser    # 需要在打了 tag 的提交上跑
+make release-snapshot      # 本地预演：出产物但不发布
+make release-check         # 只校验 .goreleaser.yaml
+```
+
+细节见 `docs/RELEASE.md`。

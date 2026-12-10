@@ -1,0 +1,154 @@
+# mptp 发布配置（GoReleaser v2 配置格式，version: 2）
+#
+# 目标：一键产出多架构静态编译二进制，并自动发布到 GitLab Release。
+#
+# 关键约定：
+#   - 版本号注入到 internal/version.Version（不是 main.version）：版本常量所在的
+#     包是 internal/version，ldflags 的 -X 目标必须写成「模块路径/包路径.变量名」，
+#     即 github.com/akmikolas/mptp/internal/version.Version。
+#   - CGO_ENABLED=0：mptp 只依赖纯 Go 实现（toml + smux），静态编译才能直接扔到
+#     任意 Linux / macOS 机器上跑，不用关心 glibc 版本。
+#   - 仓库当前没有 LICENSE 文件，所以 archives 里只放 README.md；以后补了 LICENSE
+#     再把 LICENSE 加进 files 列表（不要硬塞一个不存在的文件进去）。
+#   - 本仓库是 GitLab（不是 GitHub），所以显式写 gitlab_urls 与 changelog.use=git，
+#     否则 GoReleaser 会去调 GitHub API，必然失败。
+#
+# 依赖版本：GoReleaser v2.5.1（CI 里固定这个版本并校验 sha256）。
+
+version: 2
+
+project_name: mptp
+
+# ---------------------------------------------------------------------------
+# 构建前的准备
+# ---------------------------------------------------------------------------
+before:
+  hooks:
+    # 只下载依赖，不跑 go mod tidy：tidy 可能改写 go.sum，在 CI 里制造
+    # “工作区变脏”这种噪音。
+    - go mod download
+
+# ---------------------------------------------------------------------------
+# 构建
+# ---------------------------------------------------------------------------
+builds:
+  - id: mptp
+    main: ./cmd/mptp
+    binary: mptp
+
+    env:
+      - CGO_ENABLED=0
+
+    flags:
+      - -trimpath
+
+    # -s -w 去符号表减小体积；-X 注入版本号。
+    # 引号不能省：shell 要把 -X 'pkg.Var=value' 里的空格原样传给 ldflags。
+    ldflags:
+      - -s -w -X 'github.com/akmikolas/mptp/internal/version.Version={{ .Version }}'
+
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+    # mptp 主要跑在 Linux 路由器 / macOS 上，windows/arm64 暂时没有需求。
+    ignore:
+      - goos: windows
+        goarch: arm64
+
+    # 可复现构建：时间戳取提交时间，而不是构建机器的当前时间。
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+    # 构建完立刻自检：跑一次产物，确认版本号真的被 -X 替换进去了。
+    # {{ .Path }} 是刚构建出来的二进制绝对路径。
+    # 用 sh 显式调用，避免脚本丢了可执行位就跑不起来。
+    hooks:
+      post:
+        - cmd: sh ./scripts/verify-version.sh "{{ .Path }}"
+          output: true
+          env:
+            - MPTP_TARGET_OS={{ .Os }}
+            - MPTP_TARGET_ARCH={{ .Arch }}
+            - MPTP_EXPECTED_VERSION={{ .Version }}
+
+# ---------------------------------------------------------------------------
+# 打包
+# ---------------------------------------------------------------------------
+archives:
+  - id: mptp
+    builds:
+      - mptp
+    # 默认 tar.gz；windows 用 zip（Windows 用户更习惯 zip）。
+    format: tar.gz
+    format_overrides:
+      - goos: windows
+        format: zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    # 仓库没有 LICENSE 文件，所以这里只放 README.md。
+    files:
+      - README.md
+    # 压缩包内不再套一层目录，解包后直接就是 mptp 二进制，方便写部署脚本。
+    wrap_in_directory: false
+
+# ---------------------------------------------------------------------------
+# 校验和
+# ---------------------------------------------------------------------------
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+# ---------------------------------------------------------------------------
+# 变更日志
+# ---------------------------------------------------------------------------
+changelog:
+  # GitLab 不是 GitHub，必须显式用 git 走本地提交记录，
+  # 否则 GoReleaser 会去调 GitHub API 拿 release note（没有 token 必然失败）。
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "^build:"
+      - "^Merge pull request"
+      - "^Merge branch"
+      - "^Merge remote-tracking"
+
+# ---------------------------------------------------------------------------
+# 发布到 GitLab Release
+# ---------------------------------------------------------------------------
+release:
+  # prerelease: auto —— tag 带 -rc/-beta 之类后缀时自动标成预发布。
+  prerelease: auto
+  # 同一个 tag 重复跑流水线时用新的 release notes 覆盖旧的。
+  mode: replace
+  gitlab:
+    owner: root
+    name: mptp
+
+# 只认 GitLab token：避免本地/CI 机器上恰好存在 GITHUB_TOKEN 时，
+# GoReleaser 误判成 GitHub 仓库并往 GitHub 上传。
+force_token: gitlab
+
+# 自建 GitLab 的 API / 下载地址（默认值是 gitlab.com，必须覆盖）。
+gitlab_urls:
+  api: "https://gitlab.example.com/api/v4"
+  download: "https://gitlab.example.com"
+
+# ---------------------------------------------------------------------------
+# 快照（本地预演：goreleaser release --snapshot --clean）
+# ---------------------------------------------------------------------------
+snapshot:
+  version_template: "{{ .Version }}-snapshot"
+
+# ---------------------------------------------------------------------------
+# 杂项
+# ---------------------------------------------------------------------------
+metadata:
+  mod_timestamp: "{{ .CommitTimestamp }}"
