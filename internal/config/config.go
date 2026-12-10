@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/akmikolas/mptp/internal/protocol"
 )
 
 // Listener is a server-side entry point (nginx upstream points at it).
@@ -79,6 +81,14 @@ func (c *Server) ApplyDefaults() {
 func (c *Server) validate() error {
 	if c.Token == "" {
 		return fmt.Errorf("server.token must not be empty")
+	}
+	// The bridge rejects any probe size that is not a whole number of
+	// protocol chunks, so an illegal value here would silently keep every
+	// channel from ever being established. Fail at load time instead.
+	if normalized, _ := protocol.NormalizeProbeSize(c.ProbeBytes); normalized != c.ProbeBytes {
+		return fmt.Errorf(
+			"server.probe_bytes must be a positive multiple of %d and at most %d (got %d)",
+			protocol.ProbeChunkSize, protocol.MaxPayload, c.ProbeBytes)
 	}
 	if len(c.Listeners) == 0 {
 		return fmt.Errorf("server: at least one [[listeners]] entry is required")

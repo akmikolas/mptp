@@ -32,6 +32,14 @@ import (
 // ErrNoChannel is returned when no healthy channel is available in time.
 var ErrNoChannel = errors.New("mptp: no healthy channel available")
 
+// errProbeQuickReject marks a channel that failed the first-chunk speed gate.
+//
+// Such a channel is never reused. The bridge keeps sending the remaining
+// probe chunks after the relay stops reading, and those leftover bytes would
+// be parsed as smux frames once the connection is upgraded, poisoning the
+// session. The connection has to be closed instead.
+var errProbeQuickReject = errors.New("mptp: probe rejected on first chunk")
+
 const (
 	channelHandshakeTimeout = 10 * time.Second
 	pickPollInterval        = 20 * time.Millisecond
@@ -192,6 +200,11 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 
 	rateMbps, err := s.probe(conn)
 	if err != nil {
+		if errors.Is(err, errProbeQuickReject) {
+			s.channelSlowDropped.Add(1)
+			s.log.Warn("channel too slow, dropping",
+				"peer", remote, "quick_reject_ms", s.cfg.QuickRejectMS)
+		}
 		conn.Close()
 		return
 	}
@@ -234,13 +247,8 @@ func (s *Server) probe(conn net.Conn) (float64, error) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 
-	n := s.cfg.ProbeBytes
+	n, chunks := protocol.NormalizeProbeSize(s.cfg.ProbeBytes)
 	chunk := protocol.ProbeChunkSize
-	chunks := n / chunk
-	if chunks < 2 {
-		chunks = 2
-		n = chunks * chunk
-	}
 	hdr := make([]byte, 4)
 	binary.LittleEndian.PutUint32(hdr, uint32(n))
 	start := time.Now()
@@ -263,8 +271,12 @@ func (s *Server) probe(conn net.Conn) (float64, error) {
 		if i == 0 {
 			first := arrivals[0].Sub(start).Seconds()
 			if first > s.cfg.QuickReject().Seconds() {
-				// Clearly too slow: do not waste time reading the rest.
-				return float64(chunk) * 8 / first / 1e6, nil
+				// Clearly too slow: stop reading and drop the channel. We must
+				// not fall through to the smux upgrade, because the bridge is
+				// still sending the remaining probe chunks and those bytes
+				// would be parsed as smux frames.
+				return 0, fmt.Errorf("%w: first chunk took %.0fms (limit %dms)",
+					errProbeQuickReject, first*1000, s.cfg.QuickRejectMS)
 			}
 		}
 	}
@@ -417,13 +429,8 @@ func (s *Server) reprobe(ch *Channel) (float64, error) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 
-	n := s.cfg.ProbeBytes
+	n, chunks := protocol.NormalizeProbeSize(s.cfg.ProbeBytes)
 	chunk := protocol.ProbeChunkSize
-	chunks := n / chunk
-	if chunks < 2 {
-		chunks = 2
-		n = chunks * chunk
-	}
 	stream, err := ch.sess.OpenStream()
 	if err != nil {
 		return 0, err

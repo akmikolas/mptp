@@ -71,7 +71,7 @@ make vet test
 | `channel_listen` | 通道监听地址（**不要公网开放**，只允许 relay 本机来源） |
 | `token` | 通道认证 token（HMAC 握手） |
 | `pool_size` | 期望维持的快通道数量（建议 ≥ 并发连接数/4） |
-| `probe_bytes` / `probe_threshold_mbps` | 探测大小与快通道阈值 |
+| `probe_bytes` / `probe_threshold_mbps` | 探测大小（必须是 256KiB 的整数倍且 ≤ 1MiB）与快通道阈值 |
 | `quick_reject_ms` | 首块探测超过该时长直接判慢（加速预热） |
 | `reprobe_interval_seconds` | 空闲通道周期复检间隔（0 关闭） |
 | `metrics_listen` | Prometheus 文本指标监听（空 = 关闭） |

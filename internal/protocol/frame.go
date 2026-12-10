@@ -40,6 +40,30 @@ const (
 	TypeProbeAck byte = 5 // client -> server: n bytes
 )
 
+// NormalizeProbeSize clamps a requested probe size to the only shape the
+// handshake accepts: a whole number of ProbeChunkSize chunks, at least two
+// chunks (so the relay can measure a tail rate), and never more than
+// MaxPayload.
+//
+// Both sides must agree on this function: the relay sends the normalized
+// value, and the bridge rejects any probe size that is not already
+// normalized. A size that is not a multiple of ProbeChunkSize would otherwise
+// make the bridge abort the handshake, so every producer of a probe size has
+// to route it through here.
+func NormalizeProbeSize(n int) (bytes, chunks int) {
+	if n <= 0 {
+		n = 2 * ProbeChunkSize
+	}
+	chunks = n / ProbeChunkSize
+	if chunks < 2 {
+		chunks = 2
+	}
+	if max := MaxPayload / ProbeChunkSize; chunks > max {
+		chunks = max
+	}
+	return chunks * ProbeChunkSize, chunks
+}
+
 var (
 	ErrBadMagic   = errors.New("protocol: bad magic")
 	ErrBadVersion = errors.New("protocol: unsupported version")

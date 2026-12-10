@@ -126,8 +126,11 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 	}
 	n := int(binary.LittleEndian.Uint32(payload))
 	chunk := protocol.ProbeChunkSize
-	if n <= 0 || n > protocol.MaxPayload || n%chunk != 0 {
-		return fmt.Errorf("bad probe size %d", n)
+	// The relay must send a size the bridge can echo in whole chunks. Accept
+	// only an already normalized value so that both sides agree on the
+	// framing and the probe can never desynchronise.
+	if normalized, _ := protocol.NormalizeProbeSize(n); normalized != n {
+		return fmt.Errorf("bad probe size %d (expected %d)", n, normalized)
 	}
 	chunkData := bytes.Repeat([]byte{'P'}, chunk)
 	for sent := 0; sent < n; sent += chunk {

@@ -14,6 +14,8 @@ pool_size = 8
 # the channel only if it sustains at least probe_threshold_mbps. Probes are
 # serialized so concurrent channels do not compete for the same uplink.
 # First chunk slower than quick_reject_ms fails immediately.
+# probe_bytes must be a multiple of 256KB and at most 1MiB; any other value is
+# rejected at startup.
 probe_bytes = 1048576
 probe_timeout_seconds = 8
 probe_threshold_mbps = 16
