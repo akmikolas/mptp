@@ -27,6 +27,45 @@ type Proxy struct {
 	Local string `toml:"local"`
 }
 
+// Transport is the [transport] section of a config file.
+//
+// It describes the REALITY transport that carries the channels between the
+// relay and the bridge.
+type Transport struct {
+	// Type selects the transport. Only "reality" exists today.
+	Type string `toml:"type"`
+
+	// Listen is the public address the relay's transport listens on
+	// (server side only).
+	Listen string `toml:"listen"`
+
+	// ServerName is the SNI both sides use.
+	ServerName string `toml:"server_name"`
+
+	// Dest is the site the relay borrows the certificate from
+	// (server side only).
+	Dest string `toml:"dest"`
+
+	// PrivateKey is the relay's REALITY private key (server side only).
+	PrivateKey string `toml:"private_key"`
+
+	// PublicKey is the relay's REALITY public key (client side only).
+	PublicKey string `toml:"public_key"`
+
+	// ShortID is the REALITY short id, hex, even length, at most 16 chars.
+	ShortID string `toml:"short_id"`
+
+	// Fingerprint is the TLS fingerprint the bridge impersonates
+	// (client side only).
+	Fingerprint string `toml:"fingerprint"`
+
+	// Target is the address the bridge asks for inside the tunnel
+	// (client side only). The relay's transport redirects every connection
+	// to its own channel listener, so this only matters when the relay
+	// runs an external Xray instead of the embedded one.
+	Target string `toml:"target"`
+}
+
 // Server is the HK-side configuration.
 type Server struct {
 	ChannelListen          string     `toml:"channel_listen"`
@@ -40,6 +79,11 @@ type Server struct {
 	QuickRejectMS          int        `toml:"quick_reject_ms"`
 	MetricsListen          string     `toml:"metrics_listen"`
 	Listeners              []Listener `toml:"listeners"`
+
+	// Transport describes the embedded REALITY transport that carries the
+	// channels. An empty type means no transport section at all: the
+	// relay keeps serving plain TCP channels.
+	Transport Transport `toml:"transport"`
 
 	// StripeWidth is the number of channels one business connection is
 	// spread over.
@@ -70,6 +114,18 @@ type Client struct {
 	DialTimeoutSeconds int     `toml:"dial_timeout_seconds"`
 	StaggerMS          int     `toml:"stagger_ms"`
 	Proxies            []Proxy `toml:"proxies"`
+
+	// Transport describes the embedded REALITY transport that carries the
+	// channels. An empty type means no transport section at all: the
+	// bridge keeps dialing the relay directly.
+	Transport Transport `toml:"transport"`
+
+	// TunnelTarget is the address the bridge asks for inside the tunnel.
+	//
+	// It is not part of the file: the transport section carries it, and the
+	// command layer copies it over. Without a transport the bridge asks
+	// for ServerAddr directly.
+	TunnelTarget string `toml:"-"`
 }
 
 // ApplyDefaults fills in zero-value server options.
@@ -106,6 +162,16 @@ func (c *Server) ApplyDefaults() {
 	if c.StripeWidth == 0 {
 		c.StripeWidth = 1
 	}
+	// The transport section is optional: an absent one means the relay
+	// keeps plain TCP channels. Only a REALITY transport has defaults.
+	if c.Transport.Type == transportTypeReality {
+		if c.Transport.Fingerprint == "" {
+			c.Transport.Fingerprint = defaultFingerprint
+		}
+		// The short id is deliberately left alone. Both ends have to
+		// agree on it, so a generated value here would only break the
+		// handshake; an empty one is reported by validate() instead.
+	}
 }
 
 func (c *Server) validate() error {
@@ -141,6 +207,14 @@ func (c *Server) validate() error {
 		}
 		seen[l.Name] = true
 	}
+	// An absent transport section is fine: the relay then serves plain
+	// TCP channels. A present one has to be complete, because a half
+	// filled transport would only fail much later, in the handshake.
+	if c.Transport.Type != "" {
+		if err := validateServerTransport(c.Transport); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -157,6 +231,20 @@ func (c *Client) ApplyDefaults() {
 	}
 	if c.StaggerMS < 0 {
 		c.StaggerMS = 0
+	}
+	// The transport section is optional: an absent one means the bridge
+	// keeps dialing the relay directly.
+	if c.Transport.Type == transportTypeReality {
+		if c.Transport.Fingerprint == "" {
+			c.Transport.Fingerprint = defaultFingerprint
+		}
+		// The target is the address the bridge asks for inside the
+		// tunnel. It only matters when the relay runs an external
+		// Xray; the embedded transport redirects everything to the
+		// relay's own channel listener.
+		if c.Transport.Target == "" {
+			c.Transport.Target = defaultTransportTarget
+		}
 	}
 }
 
@@ -180,6 +268,13 @@ func (c *Client) validate() error {
 			return fmt.Errorf("client.proxies: duplicate name %q", p.Name)
 		}
 		seen[p.Name] = true
+	}
+	// An absent transport section is fine: the bridge then dials the
+	// relay directly. A present one has to be complete.
+	if c.Transport.Type != "" {
+		if err := validateClientTransport(c.Transport); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/akmikolas/mptp/internal/client"
 	"github.com/akmikolas/mptp/internal/config"
 	"github.com/akmikolas/mptp/internal/server"
+	"github.com/akmikolas/mptp/internal/transport"
 	"github.com/akmikolas/mptp/internal/version"
 )
 
@@ -33,6 +34,8 @@ func main() {
 		runClient(os.Args[2:])
 	case "check":
 		runCheck(os.Args[2:])
+	case "keygen":
+		runKeygen()
 	case "version", "-v", "--version":
 		fmt.Printf("mptp %s\n", version.Version)
 	default:
@@ -48,9 +51,31 @@ Usage:
   mptp server -c <config.toml>   # relay side (like frps)
   mptp client -c <config.toml>   # bridge side (like frpc)
   mptp check  -c <config.toml>   # validate config and print a summary
+  mptp keygen                    # generate a REALITY key pair and a short id
   mptp version
 
 `, version.Version)
+}
+
+// runKeygen prints the values the transport section needs.
+//
+// The key pair belongs to the relay: the private key stays there, the public
+// key goes into the bridge configuration. The short id is shared by both.
+func runKeygen() {
+	priv, pub, err := transport.GenerateKeyPair()
+	if err != nil {
+		fail("keygen: %v", err)
+	}
+	shortID, err := transport.GenerateShortID()
+	if err != nil {
+		fail("keygen: %v", err)
+	}
+	fmt.Printf("# relay side ([transport] of server.toml)\n")
+	fmt.Printf("private_key = %q\n", priv)
+	fmt.Printf("\n# bridge side ([transport] of client.toml)\n")
+	fmt.Printf("public_key = %q\n", pub)
+	fmt.Printf("\n# both sides\n")
+	fmt.Printf("short_id = %q\n", shortID)
 }
 
 func newLogger() *slog.Logger {
@@ -77,9 +102,42 @@ func runServer(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// The embedded transport carries the channels to the bridge. It has to
+	// come up first: it delivers every accepted connection to the relay's
+	// channel listener.
+	if cfg.Transport.Type != "" {
+		tr, err := transport.NewServer(transportConfig(cfg.Transport, cfg.Token), cfg.ChannelListen)
+		if err != nil {
+			fail("server: %v", err)
+		}
+		defer tr.Close()
+		log.Info("transport ready", "addr", tr.Addr(), "type", cfg.Transport.Type)
+	}
+
 	if err := server.New(cfg, log).Run(ctx); err != nil {
 		log.Error("server exited with error", "err", err)
 		os.Exit(1)
+	}
+}
+
+// transportConfig turns the configuration of a transport section into the
+// form the transport package expects.
+//
+// The user id of the transport is derived from the token: both ends already
+// share the token, so asking for a second secret to keep in sync would be
+// one secret too many.
+func transportConfig(t config.Transport, token string) *transport.Config {
+	return &transport.Config{
+		Type:        t.Type,
+		Listen:      t.Listen,
+		ServerName:  t.ServerName,
+		Dest:        t.Dest,
+		PrivateKey:  t.PrivateKey,
+		PublicKey:   t.PublicKey,
+		ShortID:     t.ShortID,
+		Fingerprint: t.Fingerprint,
+		UUID:        config.UUIDFromToken(token),
 	}
 }
 
@@ -99,6 +157,26 @@ func runClient(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// The embedded transport carries the channels to the relay. The bridge
+	// keeps speaking SOCKS5 to itself, so it only has to be pointed at the
+	// transport's own listener instead of an externally installed Xray.
+	if cfg.Transport.Type != "" {
+		tcfg := transportConfig(cfg.Transport, cfg.Token)
+		// The transport dials the relay where the world can reach it.
+		tcfg.Address = cfg.ServerAddr
+		tr, err := transport.NewClient(tcfg, cfg.Transport.Target)
+		if err != nil {
+			fail("client: %v", err)
+		}
+		defer tr.Close()
+		cfg.Socks5 = tr.Addr()
+		// Inside the tunnel the bridge asks for the relay's channel
+		// listener, not for the public address of the relay.
+		cfg.TunnelTarget = cfg.Transport.Target
+		log.Info("transport ready", "relay", cfg.ServerAddr, "type", cfg.Transport.Type)
+	}
+
 	if err := client.New(cfg, log).Run(ctx); err != nil {
 		log.Error("client exited with error", "err", err)
 		os.Exit(1)

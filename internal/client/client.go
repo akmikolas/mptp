@@ -314,10 +314,18 @@ func (c *Client) openProxy(stream *smux.Stream, br *bufio.Reader, name string) {
 // dialServer connects to the server channel port, optionally through a local
 // SOCKS5 proxy (typically Xray REALITY).
 func (c *Client) dialServer() (net.Conn, error) {
-	if c.cfg.Socks5 == "" {
-		return net.DialTimeout("tcp", c.cfg.ServerAddr, c.cfg.DialTimeout())
+	// The address the bridge asks for inside the tunnel is the relay's
+	// channel listener. It is only different from ServerAddr when a
+	// transport is in the way: the transport delivers the connection to the
+	// relay, so asking for the relay's public address would be wrong.
+	target := c.cfg.ServerAddr
+	if c.cfg.TunnelTarget != "" {
+		target = c.cfg.TunnelTarget
 	}
-	return dialSocks5(c.cfg.Socks5, c.cfg.ServerAddr, c.cfg.DialTimeout())
+	if c.cfg.Socks5 == "" {
+		return net.DialTimeout("tcp", target, c.cfg.DialTimeout())
+	}
+	return dialSocks5(c.cfg.Socks5, target, c.cfg.DialTimeout())
 }
 
 // dialSocks5 performs a minimal SOCKS5 CONNECT (no auth).
