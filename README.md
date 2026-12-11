@@ -36,6 +36,13 @@
   隧道空转。RTT 作为基础项，让空闲的快隧道排在空闲的慢隧道前面；流数项让已经
   跑满的通道给空闲通道让位，并发连接因此摊到整个通道池上。
   等待通道时是**事件唤醒**（通道集合一变就通知），不是每 20ms 轮询。
+- **条带化**：一条业务连接可以拆成块，摊到多条通道上传输（`stripe_width`）。
+  单条流的速度上限本来是它所在通道的速率（实测 60 Mbps），而线路的上行能跑
+  76 Mbps——差的那部分只有并发才能吃到。条带化让**单条**流也能用上多条的速率：
+  bridge 把本地服务的响应切成块、按 `seq` 轮转分摊到各条通道，relay 再按 `seq`
+  还原成一条有序的字节流。
+  代价是：这条流的速度由**最慢**的那条通道决定，而且中途掉一条通道整条连接就
+  失败（字节流会断在半路，没法降级成"少几条通道继续跑"）。默认关闭。
 - **复用**：通道通过后包在 smux 会话里（窗口 4MB / 帧 64KB），每条业务连接是一个 smux stream；
 - **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
   server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
@@ -87,6 +94,7 @@ make vet test
 | `reprobe_interval_seconds` | 空闲通道周期复检间隔（**写 0 = 关闭**；不写则用默认 60s） |
 | `metrics_listen` | Prometheus 文本指标监听（空 = 关闭） |
 | `queue_timeout_seconds` | 无快通道时用户连接排队时长 |
+| `stripe_width` | 一条业务连接摊到几条通道（**默认 1 = 关闭**；2–16 开启条带化） |
 | `[[listeners]]` | nginx upstream 指向的本地端口 → 名字 |
 
 | 客户端 | 说明 |
@@ -124,10 +132,31 @@ stream 首行是 `OPEN <proxy-name>`，client 回复 `OK` 或 `ERR <reason>`，�
 |---|---|---|
 | `PING` | server→client | 复检时刷新 RTT，client 回 `PONG` |
 | `PROBE <n>` | server→client | 回环 n 字节，用来复测速率 |
-| `OPEN <name>` | server→client | 打开业务连接 |
+| `OPEN <name>` | server→client | 打开业务连接（单通道） |
+| `OPEN <name> <transfer-id> <width>` | server→client | 打开业务连接（条带化，`width` 条通道共用） |
 
 命令与后续的裸字节共用同一个 `bufio.Reader`——新建一个 reader 会把上一个 reader
 已经缓冲的字节丢掉，导致探测长度错位或隧道首段字节丢失。
+
+### 条带化的数据阶段
+
+条带化连接在命令阶段之后分成两个方向：
+
+- **请求方向**（server→client）：裸字节，走第一条 stream。请求没有块头，也就没有
+  顺序信息，没法摊开，所以只走一条；
+- **响应方向**（client→server）：每条 stream 上一串**块**：
+
+  ```
+  seq (uint32, LE) | len (uint32, LE) | payload
+  ```
+
+  `seq` 是**整条连接内全局递增**的块序号。bridge 按 `seq % width` 把块轮转分摊到
+  各条通道，各条通道是独立的 TCP 流，到达顺序不保证，relay 靠 `seq` 还原顺序。
+
+relay 侧的重组器对内存有上限：乱序缓存 64MiB（超了说明通道严重失衡，判定整条连接
+失败），就绪队列 4MiB（写侧跟不上时让读取方阻塞，形成对用户的背压而不是无限缓存）。
+所有 stream 都结束后会先把缓存里的块刷完；如果中间缺号，判定响应被截断，整条连接
+失败——悄悄少发一段字节比直接失败更糟。
 
 ## 设计原则
 
@@ -148,6 +177,7 @@ stream 首行是 `OPEN <proxy-name>`，client 回复 `OK` 或 `ERR <reason>`，�
 | 4 并发 4×200MB | 83.6s，**9.56 MB/s（76 Mbps）** |
 | 周期复检（30s） | 22 次通过、3 次退化通道被移出重建 |
 | 同时段 frp 对照 | 0.31–0.36 MB/s（约 2.5–2.9 Mbps） |
+| 条带化（`stripe_width=4`） | **尚未在真链路实测**——只在 loopback 验证过正确性（40MB 逐字节一致） |
 
 ## 与 frp 的关系
 
@@ -167,6 +197,8 @@ mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配�
 | `mptp_channel_rtt_ms{id}` | gauge | 每条通道最近一次实测往返时延 |
 | `mptp_channel_streams{id}` | gauge | 每条通道当前活跃业务流数 |
 | `mptp_streams_active` | gauge | 活跃业务流数 |
+| `mptp_stripe_width` | gauge | 当前配置的条带宽度（1 = 关闭） |
+| `mptp_striped_transfers_total` | counter | 条带化连接数 |
 | `mptp_channel_accepted_total` | counter | 通过探测入池的通道数 |
 | `mptp_channel_slow_dropped_total` | counter | 建立时探测太慢被丢弃的通道数 |
 | `mptp_channel_reprobe_ok_total` | counter | 复检通过的次数 |
@@ -186,10 +218,15 @@ mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配�
   - ⬜ 平滑重载（SIGHUP）：改阈值/加 listener 不重启（改 listener 目前要重启）；
   - ⬜ 可选 mTLS：外层已是 REALITY，收益有限，优先级低；
   - ⬜ 24h 浸泡测试、灰度上生产；
-- **P4（规划）**：**单条业务流跨多条通道做条带化（striping）**。
-  现在一条业务连接只走一条通道，所以单流上限就是那条通道的速率（实测 60 Mbps），
-  而多流并发才能吃到上行总带宽（实测 76 Mbps）。把单条流按块拆到多条通道上，
-  是剩下的最大带宽空间；代价是协议要加一层分片/重组，且中途断链难以续传。
+- **P4（已完成）**：**条带化（striping）**——一条业务连接拆成块摊到多条通道上，
+  单条流不再被单条通道的速率卡住（实测单流 60 Mbps vs 上行总带宽 76 Mbps）。
+  `stripe_width` 控制宽度，**默认 1 = 关闭**，上线前请先在真链路上做 A/B 实测。
+- **P5（待做）**：
+  - ⬜ 平滑重载（SIGHUP）：改阈值/加 listener 不重启（改 listener 目前要重启）；
+  - ⬜ 条带化的链路容错：中途掉一条通道目前整条连接失败，可以考虑降级到剩余通道
+    （需要给块加"流边界"标记才能安全续传）；
+  - ⬜ 可选 mTLS：外层已是 REALITY，收益有限，优先级低；
+  - ⬜ 24h 浸泡测试、灰度上生产。
 
 ## 发布
 

@@ -101,16 +101,110 @@ func (s *Server) pick(timeout time.Duration) (*Channel, error) {
 	}
 }
 
+// pickMany returns the width channels that are expected to finish a
+// stream first, waiting up to timeout for enough of them to show up.
+//
+// It is the striped version of pick(): the channels come back from best to
+// worst, so the first one carries the request bytes and the rest are used
+// for the response blocks.
+//
+// Every channel is distinct. Two streams on the same channel would share
+// its uplink, and the transfer would be slower than a single stream on the
+// best channel, which is the opposite of what striping is for.
+//
+// The wait is event driven like the one of pick(): the channel set is
+// broadcast on every change, so a transfer that arrives while the pool is
+// too small is served as soon as the missing channels show up.
+func (s *Server) pickMany(width int, timeout time.Duration) ([]*Channel, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		chans := s.pickManyLocked(width)
+		// The notify channel is captured while the lock is held, next to
+		// the scan itself, exactly like pick() does it: a change that
+		// happened before the lock is already visible in the scan, a
+		// change that happens after the unlock closes exactly this
+		// channel, so no wakeup can be missed.
+		notify := s.notify
+		s.mu.Unlock()
+
+		if len(chans) == width {
+			return chans, nil
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, ErrNoChannel
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-notify:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+// pickManyLocked reserves a stream slot on the width best channels.
+//
+// The channels are taken one after the other, each time with the same
+// score pick() uses: the slot that is reserved on a channel raises its
+// score, so the second channel is the best one *after* the first channel
+// got its share. Scoring them all with the counters of an idle pool would
+// ignore that the channels share the same uplink.
+//
+// When the pool holds too few channels, the reserved slots are given back
+// and the caller waits: a transfer cannot start on less than the width it
+// was planned with.
+func (s *Server) pickManyLocked(width int) []*Channel {
+	chosen := make([]*Channel, 0, width)
+	taken := make(map[*Channel]bool, width)
+	for len(chosen) < width {
+		best := s.pickBestLocked(taken)
+		if best == nil {
+			break
+		}
+		best.streams.Add(1)
+		taken[best] = true
+		chosen = append(chosen, best)
+	}
+	if len(chosen) < width {
+		for _, ch := range chosen {
+			ch.streams.Add(-1)
+		}
+		return nil
+	}
+	return chosen
+}
+
 // pickLocked scans the pool and reserves a stream slot on the best channel.
 //
 // Reserving the slot under the same lock as the scan is what makes the
 // selection race free: bumping the counter after unlocking would let two
 // goroutines pick the same channel and both believe they got an idle one.
 func (s *Server) pickLocked() *Channel {
+	best := s.pickBestLocked(nil)
+	if best != nil {
+		best.streams.Add(1)
+	}
+	return best
+}
+
+// pickBestLocked returns the channel with the best score, skipping the
+// closed ones, the ones that are being re-probed and the ones that are
+// already taken.
+//
+// The score of a channel that was never measured is +Inf: without a rate
+// there is no way to tell whether it is the best channel or a slow one,
+// so such a channel is never used.
+func (s *Server) pickBestLocked(taken map[*Channel]bool) *Channel {
 	var best *Channel
 	bestScore := math.Inf(1)
 	for _, ch := range s.chans {
 		if ch.closed.Load() || ch.probing.Load() {
+			continue
+		}
+		if taken[ch] {
 			continue
 		}
 		score := pickScore(ch)
@@ -123,9 +217,6 @@ func (s *Server) pickLocked() *Channel {
 		if best == nil || score < bestScore || (score == bestScore && ch.id < best.id) {
 			best, bestScore = ch, score
 		}
-	}
-	if best != nil {
-		best.streams.Add(1)
 	}
 	return best
 }

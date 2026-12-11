@@ -105,6 +105,9 @@ type Server struct {
 	// compete for the same uplink (which would make every channel look slow).
 	probeMu sync.Mutex
 
+	// transferIDs hands out the identifiers of the striped transfers.
+	transferIDs *transferIDs
+
 	m *metrics.Registry
 
 	channelAccepted    *atomic.Uint64
@@ -113,12 +116,13 @@ type Server struct {
 	channelReprobeBad  *atomic.Uint64
 	userConns          *atomic.Uint64
 	userRejected       *atomic.Uint64
+	stripedTransfers   *atomic.Uint64
 }
 
 // New creates a Server.
 func New(cfg *config.Server, log *slog.Logger) *Server {
 	cfg.ApplyDefaults()
-	s := &Server{cfg: cfg, log: log, notify: make(chan struct{})}
+	s := &Server{cfg: cfg, log: log, notify: make(chan struct{}), transferIDs: newTransferIDs()}
 	s.m = metrics.New(s.snapshot)
 	s.channelAccepted = s.m.Counter("mptp_channel_accepted_total")
 	s.channelSlowDropped = s.m.Counter("mptp_channel_slow_dropped_total")
@@ -126,6 +130,11 @@ func New(cfg *config.Server, log *slog.Logger) *Server {
 	s.channelReprobeBad = s.m.Counter("mptp_channel_reprobe_slow_dropped_total")
 	s.userConns = s.m.Counter("mptp_user_conns_total")
 	s.userRejected = s.m.Counter("mptp_user_conns_rejected_total")
+	s.stripedTransfers = s.m.Counter("mptp_striped_transfers_total")
+	// The configured stripe width is exported so that an operator can see
+	// from the metrics alone whether striping is switched on: a width of 1
+	// means every connection rides a single channel.
+	s.m.Gauge("mptp_stripe_width").Store(int64(cfg.StripeWidth))
 	return s
 }
 
@@ -550,6 +559,13 @@ func (s *Server) reprobe(ch *Channel) (float64, time.Duration, error) {
 
 func (s *Server) handleUserConn(name string, conn net.Conn) {
 	s.userConns.Add(1)
+	if s.cfg.StripeWidth > 1 {
+		// Striped path: the connection is spread over several channels.
+		// The plain path below is untouched, a single channel transfer
+		// does not need any of the striping machinery.
+		s.handleStripedConn(name, conn)
+		return
+	}
 	ch, err := s.pick(s.cfg.QueueTimeout())
 	if err != nil {
 		s.userRejected.Add(1)
@@ -565,7 +581,7 @@ func (s *Server) handleUserConn(name string, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	if _, err := fmt.Fprintf(stream, "OPEN %s\n", name); err != nil {
+	if _, err := fmt.Fprint(stream, openCommand(name, 0, 1)); err != nil {
 		stream.Close()
 		conn.Close()
 		return

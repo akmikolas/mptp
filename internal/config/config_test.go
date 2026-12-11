@@ -125,3 +125,42 @@ func TestLoadServerRejectsNegativeReprobeInterval(t *testing.T) {
 		t.Fatalf("error %q does not mention reprobe_interval_seconds", err)
 	}
 }
+
+// Striping is off by default and its width has to stay within the range the
+// relay can actually serve.
+func TestLoadServerStripeWidth(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    int
+		wantErr bool
+	}{
+		{"absent", "", 1, false},
+		{"one", "stripe_width = 1\n", 1, false},
+		{"four", "stripe_width = 4\n", 4, false},
+		{"max", "stripe_width = 16\n", 16, false},
+		{"too_large", "stripe_width = 17\n", 0, true},
+		{"negative", "stripe_width = -2\n", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeServerConfig(t, serverConfigBody(tc.body))
+			cfg, err := LoadServer(path)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("LoadServer(%q) succeeded, want error", tc.body)
+				}
+				if !strings.Contains(err.Error(), "stripe_width") {
+					t.Fatalf("error %q does not mention stripe_width", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadServer(%q) = %v, want success", tc.body, err)
+			}
+			if cfg.StripeWidth != tc.want {
+				t.Fatalf("StripeWidth = %d, want %d", cfg.StripeWidth, tc.want)
+			}
+		})
+	}
+}

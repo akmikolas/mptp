@@ -11,6 +11,10 @@ import (
 	"github.com/akmikolas/mptp/internal/protocol"
 )
 
+// MaxStripeWidth is the largest number of channels one business connection
+// may be spread over.
+const MaxStripeWidth = 16
+
 // Listener is a server-side entry point (nginx upstream points at it).
 type Listener struct {
 	Name   string `toml:"name"`
@@ -36,6 +40,17 @@ type Server struct {
 	QuickRejectMS          int        `toml:"quick_reject_ms"`
 	MetricsListen          string     `toml:"metrics_listen"`
 	Listeners              []Listener `toml:"listeners"`
+
+	// StripeWidth is the number of channels one business connection is
+	// spread over.
+	//
+	// A value of 1 keeps the plain behaviour: every connection rides a
+	// single channel. A larger value splits the local service's response
+	// into blocks and spreads them over that many channels, which lets a
+	// single transfer use more than the rate of its fastest channel. The
+	// price is that the fastest channel no longer bounds the transfer, the
+	// slowest one does.
+	StripeWidth int `toml:"stripe_width"`
 
 	// ReprobeDisabled turns the periodic re-probe off. It exists because
 	// "reprobe_interval_seconds = 0" and "the key is absent" mean different
@@ -85,6 +100,12 @@ func (c *Server) ApplyDefaults() {
 	if c.QuickRejectMS <= 0 {
 		c.QuickRejectMS = 500
 	}
+	// Only an unset value is defaulted here. A negative width has to stay
+	// negative until validate() sees it, otherwise the default would hide a
+	// typo in the config file.
+	if c.StripeWidth == 0 {
+		c.StripeWidth = 1
+	}
 }
 
 func (c *Server) validate() error {
@@ -101,6 +122,13 @@ func (c *Server) validate() error {
 	}
 	if len(c.Listeners) == 0 {
 		return fmt.Errorf("server: at least one [[listeners]] entry is required")
+	}
+	// Striping spreads one connection over several channels. A width that is
+	// too large would need more channels than the pool holds, and the
+	// transfer would never start.
+	if c.StripeWidth < 1 || c.StripeWidth > MaxStripeWidth {
+		return fmt.Errorf("server.stripe_width must be between 1 and %d (got %d)",
+			MaxStripeWidth, c.StripeWidth)
 	}
 	seen := map[string]bool{}
 	for i := range c.Listeners {

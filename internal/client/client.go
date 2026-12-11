@@ -28,6 +28,12 @@ type Client struct {
 	cfg     *config.Client
 	log     *slog.Logger
 	proxies map[string]string
+	// transfers holds the striped transfers that are running. A transfer
+	// is created by the first OPEN of a connection and collects the
+	// streams of its channels.
+	transfers *transferRegistry
+	// stripe holds the timeouts of the striped transfers.
+	stripe stripeTimeouts
 }
 
 // New creates a Client.
@@ -37,7 +43,13 @@ func New(cfg *config.Client, log *slog.Logger) *Client {
 		m[p.Name] = p.Local
 	}
 	cfg.ApplyDefaults()
-	return &Client{cfg: cfg, log: log, proxies: m}
+	return &Client{
+		cfg:       cfg,
+		log:       log,
+		proxies:   m,
+		transfers: newTransferRegistry(),
+		stripe:    defaultStripeTimeouts(),
+	}
 }
 
 // Run starts pool_size channel workers and blocks until ctx is cancelled.
@@ -207,11 +219,11 @@ func readHandshake(conn net.Conn) (probeSize, pings int, err error) {
 // and a second reader would drop them, which would shift the probe bytes or
 // the first bytes of a tunneled connection.
 func (c *Client) handleStream(stream *smux.Stream) {
-	defer stream.Close()
 	br := bufio.NewReader(stream)
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
+			stream.Close()
 			return
 		}
 		fields := strings.Fields(line)
@@ -220,17 +232,29 @@ func (c *Client) handleStream(stream *smux.Stream) {
 			// Latency probe: answer it and keep the stream open, the relay
 			// sends more commands on it.
 			if _, err := fmt.Fprint(stream, "PONG\n"); err != nil {
+				stream.Close()
 				return
 			}
 		case len(fields) == 2 && fields[0] == "PROBE":
 			// Re-probe request from the relay: echo n bytes in 256KB chunks.
 			c.echoProbe(stream, fields[1])
+			stream.Close()
 			return
 		case len(fields) == 2 && fields[0] == "OPEN":
 			c.openProxy(stream, br, fields[1])
+			stream.Close()
+			return
+		case len(fields) == 4 && fields[0] == "OPEN":
+			// Striped transfer: the streams of one connection share the
+			// response. The transfer owns the stream from here on, so it
+			// must not be closed when this function returns.
+			if !c.openStriped(stream, br, fields[1], fields[2], fields[3]) {
+				stream.Close()
+			}
 			return
 		default:
 			_, _ = fmt.Fprint(stream, "ERR bad request\n")
+			stream.Close()
 			return
 		}
 	}

@@ -28,6 +28,20 @@ queue_timeout_seconds = 3
 # threshold is removed and the bridge reconnects (0 disables).
 reprobe_interval_seconds = 60
 
+# Striping: how many channels one business connection is spread over.
+#
+# 1 (the default) means every connection rides a single channel, exactly as
+# before. A larger value makes the bridge split the local service's response
+# into blocks and spread them over that many channels, and the relay puts
+# them back together. A single transfer can then use more than the rate of
+# its fastest channel: the ceiling stops being "one channel" and becomes the
+# uplink of the line (measured 60 Mbps on one channel vs 76 Mbps with four).
+#
+# The price: the transfer is now only as fast as the slowest channel it
+# uses, and losing one channel kills the whole transfer instead of just
+# slowing it down. Enable it after measuring on the real link.
+stripe_width = 1
+
 # Prometheus text metrics (0.0.4). Leave empty to disable.
 metrics_listen = "127.0.0.1:9911"
 
