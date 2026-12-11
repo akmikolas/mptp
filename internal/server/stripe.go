@@ -374,46 +374,70 @@ type stripedTransfer struct {
 // s.cfg.StripeWidth channels.
 func (s *Server) handleStripedConn(name string, conn net.Conn) {
 	width := s.cfg.StripeWidth
-	chans, err := s.pickMany(width, s.cfg.QueueTimeout())
-	if err != nil {
-		s.userRejected.Add(1)
-		s.log.Warn("reject user conn: not enough channels",
-			"listener", name, "peer", conn.RemoteAddr().String(), "width", width)
-		conn.Close()
-		return
-	}
-	s.stripedTransfers.Add(1)
-	// The stream slots that the pick reserved are given back when the
-	// transfer ends, exactly like the plain path does it.
-	defer func() {
-		for _, ch := range chans {
-			ch.streams.Add(-1)
-		}
-	}()
 
-	t := &stripedTransfer{
-		srv:   s,
-		name:  name,
-		conn:  conn,
-		chans: chans,
-		width: width,
-		id:    s.transferIDs.next(),
-	}
-	if err := t.run(); err != nil {
-		s.log.Warn("striped transfer failed",
-			"listener", name, "transfer", t.id, "width", width, "err", err)
+	// A channel can die between the pick and the opening of the streams.
+	// The transfer is then started again with a fresh set of channels.
+	// That is only possible here because the request bytes are sent
+	// after the streams are open, so nothing has to be replayed.
+	for attempt := 0; attempt < maxChannelAttempts; attempt++ {
+		chans, err := s.pickMany(width, s.cfg.QueueTimeout())
+		if err != nil {
+			s.userRejected.Add(1)
+			s.log.Warn("reject user conn: not enough channels",
+				"listener", name, "peer", conn.RemoteAddr().String(), "width", width)
+			conn.Close()
+			return
+		}
+		s.stripedTransfers.Add(1)
+
+		t := &stripedTransfer{
+			srv:   s,
+			name:  name,
+			conn:  conn,
+			chans: chans,
+			width: width,
+			id:    s.transferIDs.next(),
+		}
+		streams, dead, err := t.openStreams()
+		if err != nil {
+			t.closeStreams(streams)
+			// The stream slots that the pick reserved are given back,
+			// exactly like the plain path does it.
+			for _, ch := range chans {
+				ch.streams.Add(-1)
+			}
+			if dead != nil {
+				// The channel is gone: drop it so that it is not picked
+				// again and the next attempt gets a healthy set.
+				s.dropChannel(dead, "striped transfer could not open a stream")
+			}
+			if attempt == maxChannelAttempts-1 {
+				s.log.Warn("striped transfer failed",
+					"listener", name, "transfer", t.id, "width", width, "err", err)
+				conn.Close()
+			}
+			continue
+		}
+
+		// The stream slots that the pick reserved are given back when
+		// the transfer ends.
+		defer func() {
+			for _, ch := range chans {
+				ch.streams.Add(-1)
+			}
+		}()
+		if err := t.runWithStreams(streams); err != nil {
+			s.log.Warn("striped transfer failed",
+				"listener", name, "transfer", t.id, "width", width, "err", err)
+		}
+		return
 	}
 }
 
-// run drives the transfer until it ends.
-func (t *stripedTransfer) run() error {
-	streams, err := t.openStreams()
-	if err != nil {
-		t.closeStreams(streams)
-		t.conn.Close()
-		return err
-	}
-
+// runWithStreams drives the transfer until it ends. The streams are already
+// open: the caller retries the transfer with a fresh set of channels when
+// the opening fails.
+func (t *stripedTransfer) runWithStreams(streams []*stripedStream) error {
 	m := newMerger(len(streams))
 
 	var readers sync.WaitGroup
@@ -460,7 +484,7 @@ func (t *stripedTransfer) run() error {
 // Every stream has to be accepted by the bridge: a transfer that runs on
 // fewer streams than it was planned for would wait for blocks that never
 // come, so a single refused stream fails the whole transfer.
-func (t *stripedTransfer) openStreams() ([]*stripedStream, error) {
+func (t *stripedTransfer) openStreams() ([]*stripedStream, *Channel, error) {
 	streams := make([]*stripedStream, 0, t.width)
 
 	// Open every stream and send its OPEN command before reading any
@@ -474,13 +498,13 @@ func (t *stripedTransfer) openStreams() ([]*stripedStream, error) {
 	for _, ch := range t.chans {
 		stream, err := ch.sess.OpenStream()
 		if err != nil {
-			return streams, fmt.Errorf("relay: open stream on channel %d: %w", ch.id, err)
+			return streams, ch, fmt.Errorf("relay: open stream on channel %d: %w", ch.id, err)
 		}
 		s := &stripedStream{ch: ch, stream: stream, br: bufio.NewReader(stream)}
 		streams = append(streams, s)
 
 		if _, err := fmt.Fprint(stream, openCommand(t.name, t.id, t.width)); err != nil {
-			return streams, fmt.Errorf("relay: send OPEN on channel %d: %w", ch.id, err)
+			return streams, ch, fmt.Errorf("relay: send OPEN on channel %d: %w", ch.id, err)
 		}
 	}
 
@@ -489,14 +513,14 @@ func (t *stripedTransfer) openStreams() ([]*stripedStream, error) {
 	for _, s := range streams {
 		line, err := s.br.ReadString('\n')
 		if err != nil {
-			return streams, fmt.Errorf("relay: read OPEN reply on channel %d: %w", s.ch.id, err)
+			return streams, s.ch, fmt.Errorf("relay: read OPEN reply on channel %d: %w", s.ch.id, err)
 		}
 		if reply := strings.TrimSpace(line); reply != "OK" {
-			return streams, fmt.Errorf("relay: bridge refused the transfer on channel %d: %s",
+			return streams, s.ch, fmt.Errorf("relay: bridge refused the transfer on channel %d: %s",
 				s.ch.id, reply)
 		}
 	}
-	return streams, nil
+	return streams, nil, nil
 }
 
 // readBlocks reads the blocks of one stream and hands them to the merger.
