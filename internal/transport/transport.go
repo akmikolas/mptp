@@ -182,7 +182,10 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 	}
 
 	doc := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
+		// The access log would print one line per accepted connection and
+		// drown the log of the process that embeds it. The errors still go
+		// to stderr, where they belong.
+		"log": map[string]any{"loglevel": "warning", "access": "none"},
 		"inbounds": []any{map[string]any{
 			"tag":      "reality-in",
 			"listen":   host,
@@ -261,7 +264,10 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 	}
 
 	doc := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
+		// The access log would print one line per accepted connection and
+		// drown the log of the process that embeds it. The errors still go
+		// to stderr, where they belong.
+		"log": map[string]any{"loglevel": "warning", "access": "none"},
 		"inbounds": []any{map[string]any{
 			"tag":      "socks-in",
 			"listen":   "127.0.0.1",

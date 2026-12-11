@@ -6,3 +6,4 @@ dist/
 .vscode/
 .DS_Store
 conf/*.local.toml
+test/bench/bench
