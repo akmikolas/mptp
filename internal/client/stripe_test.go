@@ -449,10 +449,9 @@ func TestStripedRegistryJoinsRunningTransfer(t *testing.T) {
 			t.Fatalf("after %d streams the registry holds %d transfers, want 1", i+1, got)
 		}
 	}
-	joined := transferStreams(t, c, id)
-	if len(joined) != width {
-		t.Fatalf("transfer has %d streams, want %d", len(joined), width)
-	}
+	// The bridge answers "OK" before it attaches the stream, so the answer
+	// says nothing about the attachment yet.
+	waitTransferStreams(t, c, id, width)
 
 	close(release)
 	readBlocks(t, readers)
