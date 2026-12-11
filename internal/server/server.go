@@ -387,14 +387,51 @@ func tailRate(arrivals []time.Time, chunk int) float64 {
 
 func (s *Server) addChannel(ch *Channel) {
 	s.mu.Lock()
+	// The pool has a size limit. A channel that arrives when the pool is
+	// full only earns a place if it is faster than the worst channel that
+	// is already in it. Without the limit the pool would grow with every
+	// reconnect of the bridge, and the channels of the previous round
+	// would stay in it: the relay would then hand out channels that are
+	// already gone.
+	if max := s.cfg.PoolSize; max > 0 && len(s.chans) >= max {
+		worst := s.worstLocked()
+		if worst == nil || ch.RateMbps() <= worst.RateMbps() {
+			s.mu.Unlock()
+			s.dropChannel(ch, "pool is full")
+			return
+		}
+		// The new channel is the better one: it takes the place of the
+		// worst channel in the pool.
+		s.removeChannelLocked(worst)
+		s.mu.Unlock()
+		s.dropChannel(worst, "replaced by a faster channel")
+		s.mu.Lock()
+	}
 	s.chans = append(s.chans, ch)
 	s.broadcastLocked()
 	s.mu.Unlock()
 }
 
-func (s *Server) removeChannel(ch *Channel) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// worstLocked returns the channel with the lowest rate, or nil when the
+// pool is empty.
+//
+// The caller must hold s.mu.
+func (s *Server) worstLocked() *Channel {
+	var worst *Channel
+	for _, ch := range s.chans {
+		if ch.closed.Load() {
+			continue
+		}
+		if worst == nil || ch.RateMbps() < worst.RateMbps() {
+			worst = ch
+		}
+	}
+	return worst
+}
+
+// removeChannelLocked removes a channel from the pool. The caller must hold
+// s.mu.
+func (s *Server) removeChannelLocked(ch *Channel) {
 	out := s.chans[:0]
 	for _, c := range s.chans {
 		if c != ch {
@@ -402,6 +439,12 @@ func (s *Server) removeChannel(ch *Channel) {
 		}
 	}
 	s.chans = out
+}
+
+func (s *Server) removeChannel(ch *Channel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeChannelLocked(ch)
 	s.broadcastLocked()
 }
 
@@ -448,8 +491,42 @@ func (s *Server) dropChannel(ch *Channel, reason string) {
 		return
 	}
 	s.removeChannel(ch)
-	_ = ch.sess.Close()
+	if ch.sess != nil {
+		_ = ch.sess.Close()
+	}
 	s.log.Warn("channel dropped", "id", ch.id, "reason", reason, "pool", s.poolSize())
+}
+
+// maxChannelAttempts is how often a user connection tries another channel
+// when the one it got turns out to be dead.
+const maxChannelAttempts = 3
+
+// openStream picks a channel and opens a stream on it.
+//
+// A channel can die between the pick and the open: the bridge went away,
+// the network dropped the connection, the session hit its keepalive
+// timeout. The user connection should not fail because of that, so the dead
+// channel is dropped and another one is tried.
+func (s *Server) openStream(timeout time.Duration) (*Channel, *smux.Stream, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxChannelAttempts; attempt++ {
+		ch, err := s.pick(timeout)
+		if err != nil {
+			return nil, nil, err
+		}
+		stream, err := ch.sess.OpenStream()
+		if err == nil {
+			return ch, stream, nil
+		}
+		lastErr = err
+		// The channel is gone. It is dropped so that it is not picked
+		// again, and the stream it was counted for is given back.
+		ch.streams.Add(-1)
+		s.log.Warn("open stream failed, trying another channel",
+			"channel", ch.id, "err", err)
+		s.dropChannel(ch, "open stream failed")
+	}
+	return nil, nil, lastErr
 }
 
 // ---------------------------------------------------------------- re-probe
@@ -566,7 +643,7 @@ func (s *Server) handleUserConn(name string, conn net.Conn) {
 		s.handleStripedConn(name, conn)
 		return
 	}
-	ch, err := s.pick(s.cfg.QueueTimeout())
+	ch, stream, err := s.openStream(s.cfg.QueueTimeout())
 	if err != nil {
 		s.userRejected.Add(1)
 		s.log.Warn("reject user conn: no channel", "listener", name, "peer", conn.RemoteAddr().String())
@@ -574,13 +651,6 @@ func (s *Server) handleUserConn(name string, conn net.Conn) {
 		return
 	}
 	defer ch.streams.Add(-1)
-
-	stream, err := ch.sess.OpenStream()
-	if err != nil {
-		s.log.Warn("open stream failed", "listener", name, "channel", ch.id, "err", err)
-		conn.Close()
-		return
-	}
 	if _, err := fmt.Fprint(stream, openCommand(name, 0, 1)); err != nil {
 		stream.Close()
 		conn.Close()
