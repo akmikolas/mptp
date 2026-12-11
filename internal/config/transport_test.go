@@ -693,3 +693,53 @@ func TestUUIDFromTokenEmpty(t *testing.T) {
 		t.Fatalf("UUIDFromToken(\"\") = %q, want %q", got, want)
 	}
 }
+
+// With a transport the channel listener is only reached from the same
+// machine. A listener that is reachable from the outside would let anyone
+// open a channel without the transport, in the clear.
+func TestTransportRequiresLoopbackChannelListener(t *testing.T) {
+	body := serverConfigWithTransport(`type = "reality"
+listen = "127.0.0.1:18443"
+server_name = "www.example.com"
+dest = "www.example.com:443"
+private_key = "` + validKey + `"
+short_id = "0123456789abcdef"
+`)
+	// The default binds to the loopback interface.
+	cfg, err := LoadServer(writeFile(t, "server.toml", body))
+	if err != nil {
+		t.Fatalf("LoadServer = %v, want success", err)
+	}
+	if cfg.ChannelListen != "127.0.0.1:19201" {
+		t.Fatalf("ChannelListen = %q, want %q", cfg.ChannelListen, "127.0.0.1:19201")
+	}
+
+	// An explicit public listener is refused.
+	public := strings.Replace(body, `channel_listen = "127.0.0.1:19201"`,
+		`channel_listen = "0.0.0.0:19201"`, 1)
+	_, err = LoadServer(writeFile(t, "server.toml", public))
+	if err == nil {
+		t.Fatal("LoadServer accepted a channel listener that is reachable from the outside")
+	}
+	if !strings.Contains(err.Error(), "server.channel_listen") {
+		t.Fatalf("error %q does not mention server.channel_listen", err)
+	}
+}
+
+// Without a transport the channel listener is the public entry point and
+// stays on every interface.
+func TestNoTransportKeepsPublicChannelListener(t *testing.T) {
+	body := `token = "x"
+
+[[listeners]]
+name = "svc"
+listen = "127.0.0.1:19200"
+`
+	cfg, err := LoadServer(writeFile(t, "server.toml", body))
+	if err != nil {
+		t.Fatalf("LoadServer = %v, want success", err)
+	}
+	if cfg.ChannelListen != "0.0.0.0:19201" {
+		t.Fatalf("ChannelListen = %q, want %q", cfg.ChannelListen, "0.0.0.0:19201")
+	}
+}

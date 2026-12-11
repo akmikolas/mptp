@@ -171,7 +171,7 @@ mptp 两端之间走普通 TCP 通道。
 
 | 服务端 | 说明 |
 |---|---|
-| `channel_listen` | 通道监听地址（**不要公网开放**，只允许 relay 本机来源） |
+| `channel_listen` | 通道监听地址（**不要公网开放**，只允许 relay 本机来源）。启用 `[transport]` 时**必须**是回环地址，写公网地址启动会直接报错 |
 | `token` | 通道认证 token（HMAC 握手）；**两端必须一致**，REALITY 的 VLESS UUID 也由它派生 |
 | `pool_size` | 期望维持的快通道数量（建议 ≥ 并发连接数/4） |
 | `probe_bytes` / `probe_threshold_mbps` | 探测大小（必须是 256KiB 的整数倍且 ≤ 1MiB）与快通道阈值 |

@@ -131,7 +131,16 @@ type Client struct {
 // ApplyDefaults fills in zero-value server options.
 func (c *Server) ApplyDefaults() {
 	if c.ChannelListen == "" {
-		c.ChannelListen = "0.0.0.0:19201"
+		if c.Transport.Type == transportTypeReality {
+			// The embedded transport hands the channels over from the same
+			// machine, so the channel listener does not have to be reachable
+			// from the outside. Binding it to the loopback interface keeps
+			// traffic from bypassing the transport: a channel that arrives
+			// in the clear is exactly the traffic the home ISP throttles.
+			c.ChannelListen = "127.0.0.1:19201"
+		} else {
+			c.ChannelListen = "0.0.0.0:19201"
+		}
 	}
 	if c.PoolSize <= 0 {
 		c.PoolSize = 8
@@ -212,6 +221,13 @@ func (c *Server) validate() error {
 	// filled transport would only fail much later, in the handshake.
 	if c.Transport.Type != "" {
 		if err := validateServerTransport(c.Transport); err != nil {
+			return err
+		}
+		// The transport delivers the channels to the channel listener over
+		// the loopback interface. A listener that is reachable from the
+		// outside would let anyone open a channel without the transport,
+		// in the clear: the exact traffic the home ISP throttles.
+		if err := validateLoopback("server.channel_listen", c.ChannelListen); err != nil {
 			return err
 		}
 	}

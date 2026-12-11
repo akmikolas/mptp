@@ -88,6 +88,28 @@ func validateClientTransport(t Transport) error {
 	return nil
 }
 
+// validateLoopback checks that an address only listens on the loopback
+// interface.
+//
+// The embedded transport hands the channels over from the same machine, so
+// the channel listener has no reason to be reachable from the outside. A
+// listener that is would accept channels that never went through the
+// transport, in the clear.
+func validateLoopback(field, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%s must be host:port (got %q)", field, addr)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%s must listen on the loopback interface when a transport is configured (got %q)", field, addr)
+	}
+	return nil
+}
+
 // validateTransportType rejects a transport the binary cannot speak.
 //
 // The check is deliberately strict: a typo in the type must not fall back
