@@ -7,3 +7,4 @@ dist/
 .DS_Store
 conf/*.local.toml
 test/bench/bench
+test/bench/throttle/throttle
