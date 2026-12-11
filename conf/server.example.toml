@@ -81,6 +81,19 @@ metrics_listen = "127.0.0.1:9911"
 # 启用方法：把下面 [transport] 段的每一行 "# " 去掉，然后填上 keygen 的值。
 # 详细说明见 docs/TRANSPORT.md。
 
+# 走真证书（推荐）：中继在自己域名的证书上做 TLS，客户端验得过证书链。
+# 监听地址建议留在回环上，前面用 nginx / haproxy 按 SNI 转进来，这样流量
+# 从 443 出去——家宽的 DPI 只放行 443 上的、证书验得过的 TLS。
+#
+# [transport]
+# type = "tls"
+# listen = "127.0.0.1:7003"
+# server_name = "mptp.example.com"
+# certificate_file = "/etc/letsencrypt/live/example.com/fullchain.pem"
+# key_file = "/etc/letsencrypt/live/example.com/privkey.pem"
+#
+# 走 REALITY（不占有域名时用，代价是带宽会被限到 3 Mbps 左右）：
+#
 # [transport]
 # type = "reality"
 # listen = "0.0.0.0:443"

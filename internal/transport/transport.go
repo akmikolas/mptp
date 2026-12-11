@@ -57,8 +57,19 @@ import (
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 )
 
-// TypeReality is the only transport type that exists today.
+// TypeReality borrows the TLS handshake of a real site.
+//
+// The certificate the client sees is signed by the REALITY auth key and
+// cannot be verified against a public CA. A home ISP that validates the
+// chain treats such a connection as unrecognisable and throttles it hard,
+// which is why TypeTLS exists.
 const TypeReality = "reality"
+
+// TypeTLS serves a certificate of the operator's own domain.
+//
+// The chain verifies, so the connection looks like an ordinary visit to
+// that domain and keeps the bandwidth the ISP allows.
+const TypeTLS = "tls"
 
 const (
 	// detectionTimeout is how long the relay waits for the REALITY server
@@ -106,6 +117,18 @@ type Config struct {
 
 	// UUID is the VLESS user id. Both ends have to use the same one.
 	UUID string
+
+	// CertificateFile is the certificate chain the relay serves for the
+	// TypeTLS transport.
+	CertificateFile string
+
+	// KeyFile is the private key that belongs to CertificateFile.
+	KeyFile string
+
+	// PinnedPeerCertSha256 pins the relay's certificate by the SHA-256 of
+	// its DER bytes. It is empty when the chain has to verify against the
+	// system roots.
+	PinnedPeerCertSha256 string
 }
 
 // Transport is a running embedded transport.
@@ -157,11 +180,20 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 	if cfg.Listen == "" {
 		return nil, fmt.Errorf("transport: listen address must not be empty")
 	}
-	if cfg.Dest == "" {
-		return nil, fmt.Errorf("transport: dest must not be empty")
-	}
-	if cfg.PrivateKey == "" {
-		return nil, fmt.Errorf("transport: private key must not be empty")
+	if cfg.Type == TypeTLS {
+		if cfg.CertificateFile == "" {
+			return nil, fmt.Errorf("transport: certificate file must not be empty")
+		}
+		if cfg.KeyFile == "" {
+			return nil, fmt.Errorf("transport: key file must not be empty")
+		}
+	} else {
+		if cfg.Dest == "" {
+			return nil, fmt.Errorf("transport: dest must not be empty")
+		}
+		if cfg.PrivateKey == "" {
+			return nil, fmt.Errorf("transport: private key must not be empty")
+		}
 	}
 	if _, _, err := net.SplitHostPort(channelTarget); err != nil {
 		return nil, fmt.Errorf("transport: bad channel target %q: %w", channelTarget, err)
@@ -177,8 +209,13 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 	// handshake, so a site that is not there or does not speak TLS breaks
 	// every channel. Without this check the relay would start happily and
 	// the failure would only show up as a handshake that never finishes.
-	if err := checkDest(cfg.Dest, cfg.ServerName, destTimeout); err != nil {
-		return nil, err
+	//
+	// The "tls" transport serves a certificate of its own and borrows
+	// nothing, so there is no site to check.
+	if cfg.Type == TypeReality {
+		if err := checkDest(cfg.Dest, cfg.ServerName, destTimeout); err != nil {
+			return nil, err
+		}
 	}
 
 	doc := map[string]any{
@@ -187,7 +224,7 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 		// to stderr, where they belong.
 		"log": map[string]any{"loglevel": "warning", "access": "none"},
 		"inbounds": []any{map[string]any{
-			"tag":      "reality-in",
+			"tag":      "transport-in",
 			"listen":   host,
 			"port":     port,
 			"protocol": "vless",
@@ -195,18 +232,7 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 				"clients":    []any{map[string]any{"id": cfg.UUID}},
 				"decryption": "none",
 			},
-			"streamSettings": map[string]any{
-				"network":  "tcp",
-				"security": "reality",
-				"realitySettings": map[string]any{
-					"show":        false,
-					"dest":        cfg.Dest,
-					"xver":        0,
-					"serverNames": []string{cfg.ServerName},
-					"privateKey":  cfg.PrivateKey,
-					"shortIds":    []string{cfg.ShortID},
-				},
-			},
+			"streamSettings": serverStreamSettings(cfg),
 		}},
 		"outbounds": []any{map[string]any{
 			"tag":      "direct",
@@ -225,9 +251,11 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 	// before it is done waits for it in five second steps. Waiting here
 	// moves that cost to the startup of the relay instead of the first
 	// channel that wants to use it.
-	if err := waitForDetection(cfg.Dest, cfg.ServerName, detectionTimeout); err != nil {
-		_ = instance.Close()
-		return nil, fmt.Errorf("transport: %w", err)
+	if cfg.Type == TypeReality {
+		if err := waitForDetection(cfg.Dest, cfg.ServerName, detectionTimeout); err != nil {
+			_ = instance.Close()
+			return nil, fmt.Errorf("transport: %w", err)
+		}
 	}
 	return &Transport{instance: instance, listen: cfg.Listen}, nil
 }
@@ -244,7 +272,7 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 	if cfg.Address == "" {
 		return nil, fmt.Errorf("transport: relay address must not be empty")
 	}
-	if cfg.PublicKey == "" {
+	if cfg.Type == TypeReality && cfg.PublicKey == "" {
 		return nil, fmt.Errorf("transport: public key must not be empty")
 	}
 	if _, _, err := net.SplitHostPort(tunnelTarget); err != nil {
@@ -285,17 +313,7 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 					"users":   []any{map[string]any{"id": cfg.UUID, "encryption": "none"}},
 				}},
 			},
-			"streamSettings": map[string]any{
-				"network":  "tcp",
-				"security": "reality",
-				"realitySettings": map[string]any{
-					"serverName":  cfg.ServerName,
-					"fingerprint": cfg.Fingerprint,
-					"publicKey":   cfg.PublicKey,
-					"shortId":     cfg.ShortID,
-					"spiderX":     "/",
-				},
-			},
+			"streamSettings": clientStreamSettings(cfg),
 		}},
 	}
 
@@ -311,19 +329,85 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 
 // checkCommon validates the settings both sides need.
 func checkCommon(cfg *Config) error {
-	if cfg.Type != TypeReality {
+	if cfg.Type != TypeReality && cfg.Type != TypeTLS {
 		return fmt.Errorf("transport: unsupported type %q", cfg.Type)
 	}
 	if cfg.ServerName == "" {
 		return fmt.Errorf("transport: server name must not be empty")
 	}
-	if cfg.ShortID == "" {
-		return fmt.Errorf("transport: short id must not be empty")
-	}
 	if cfg.UUID == "" {
 		return fmt.Errorf("transport: uuid must not be empty")
 	}
+	// The short id and the REALITY key pair only exist for REALITY.
+	if cfg.Type == TypeReality {
+		if cfg.ShortID == "" {
+			return fmt.Errorf("transport: short id must not be empty")
+		}
+	}
 	return nil
+}
+
+// serverStreamSettings builds the stream settings of the relay's inbound.
+func serverStreamSettings(cfg *Config) map[string]any {
+	if cfg.Type == TypeTLS {
+		return map[string]any{
+			"network":  "tcp",
+			"security": "tls",
+			"tlsSettings": map[string]any{
+				"certificates": []any{map[string]any{
+					"certificateFile": cfg.CertificateFile,
+					"keyFile":         cfg.KeyFile,
+					// The certificate is read once at startup. Xray's
+					// hot reload ticker rewrites the certificate while a
+					// handshake reads it, which is a data race in the
+					// core; a renewed certificate needs a restart of the
+					// relay instead.
+					"oneTimeLoading": true,
+				}},
+				"alpn":       []string{"h2", "http/1.1"},
+				"minVersion": "1.2",
+			},
+		}
+	}
+	return map[string]any{
+		"network":  "tcp",
+		"security": "reality",
+		"realitySettings": map[string]any{
+			"show":        false,
+			"dest":        cfg.Dest,
+			"xver":        0,
+			"serverNames": []string{cfg.ServerName},
+			"privateKey":  cfg.PrivateKey,
+			"shortIds":    []string{cfg.ShortID},
+		},
+	}
+}
+
+// clientStreamSettings builds the stream settings of the bridge's outbound.
+func clientStreamSettings(cfg *Config) map[string]any {
+	if cfg.Type == TypeTLS {
+		return map[string]any{
+			"network":  "tcp",
+			"security": "tls",
+			"tlsSettings": map[string]any{
+				"serverName":           cfg.ServerName,
+				"pinnedPeerCertSha256": cfg.PinnedPeerCertSha256,
+				"fingerprint":          cfg.Fingerprint,
+				"alpn":                 []string{"h2", "http/1.1"},
+			},
+		}
+	}
+	return map[string]any{
+		"network":  "tcp",
+		"security": "reality",
+		"realitySettings": map[string]any{
+			"serverName":  cfg.ServerName,
+			"fingerprint": cfg.Fingerprint,
+			"publicKey":   cfg.PublicKey,
+			"shortId":     cfg.ShortID,
+			"spiderX":     "/",
+		},
+	}
 }
 
 // checkDest makes sure the site the relay borrows the handshake from is

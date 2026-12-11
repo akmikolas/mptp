@@ -42,10 +42,14 @@ dial_timeout_seconds = 10
 #   3. private_key 和 short_id 写进 server.toml（中继侧）。
 #
 # 字段说明：
-#   type         目前只有 "reality"
+#   type         "reality" 或 "tls"
+#                "tls" 用的是中继自己域名的真证书，客户端能验过证书链；
+#                家宽的 DPI 只会把「证书验不过」的加密长连接限速到 3 Mbps，
+#                所以真链路上要用 "tls"，"reality" 只在不介意带宽时用。
 #   server_name  SNI，两端必须完全一致
-#   public_key   中继 REALITY 私钥对应的公钥（`mptp keygen` 生成）
+#   public_key   中继 REALITY 私钥对应的公钥（`mptp keygen` 生成，type="reality" 才要）
 #   short_id     两端必须完全一致的短 ID：hex、偶数长度、不超过 16 个字符
+#                （type="reality" 才要）
 #   fingerprint  模拟的 TLS 指纹，默认 "chrome"
 #   target       bridge 在隧道里请求的地址，默认 "127.0.0.1:19201"（中继的
 #                通道监听地址）。中继跑内置传输时，内置传输会把所有连接
@@ -56,6 +60,18 @@ dial_timeout_seconds = 10
 # 启用方法：把下面 [transport] 段的每一行 "# " 去掉，然后填上 keygen 的值。
 # 详细说明见 docs/TRANSPORT.md。
 
+# 走真证书（推荐，真链路上带宽是这个的十几倍）：
+# 中继侧的 [transport] 用 type = "tls"，证书是它自己域名的证书；
+# 桥侧只要对上 SNI，证书链由公共 CA 验，中继不用再单独配公钥。
+#
+# [transport]
+# type = "tls"
+# server_name = "mptp.example.com"
+# fingerprint = "chrome"
+# target = "127.0.0.1:19201"
+#
+# 走 REALITY（不占有域名时用，代价是带宽会被限到 3 Mbps 左右）：
+#
 # [transport]
 # type = "reality"
 # server_name = "www.bing.com"

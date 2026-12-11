@@ -32,7 +32,7 @@ type Proxy struct {
 // It describes the REALITY transport that carries the channels between the
 // relay and the bridge.
 type Transport struct {
-	// Type selects the transport. Only "reality" exists today.
+	// Type selects the transport: "reality" or "tls".
 	Type string `toml:"type"`
 
 	// Listen is the public address the relay's transport listens on
@@ -58,6 +58,25 @@ type Transport struct {
 	// Fingerprint is the TLS fingerprint the bridge impersonates
 	// (client side only).
 	Fingerprint string `toml:"fingerprint"`
+
+	// CertificateFile is the certificate the relay serves for the "tls"
+	// transport (server side only). It has to be a certificate chain that
+	// a client can verify against a public CA, otherwise the home ISP
+	// treats the connection as unrecognisable and throttles it.
+	CertificateFile string `toml:"certificate_file"`
+
+	// KeyFile is the private key that belongs to CertificateFile
+	// (server side only).
+	KeyFile string `toml:"key_file"`
+
+	// PinnedPeerCertSha256 pins the relay's certificate by the SHA-256 of
+	// its DER bytes (client side only).
+	//
+	// It is the way to use a certificate that the public CAs do not
+	// vouch for, without giving up the check altogether. Leaving it empty
+	// makes the bridge verify the chain against the system roots, which
+	// is what a relay with a Let's Encrypt certificate needs.
+	PinnedPeerCertSha256 string `toml:"pinned_peer_cert_sha256"`
 
 	// Target is the address the bridge asks for inside the tunnel
 	// (client side only). The relay's transport redirects every connection

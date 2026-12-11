@@ -138,6 +138,10 @@ func transportConfig(t config.Transport, token string) *transport.Config {
 		ShortID:     t.ShortID,
 		Fingerprint: t.Fingerprint,
 		UUID:        config.UUIDFromToken(token),
+
+		CertificateFile:      t.CertificateFile,
+		KeyFile:              t.KeyFile,
+		PinnedPeerCertSha256: t.PinnedPeerCertSha256,
 	}
 }
 

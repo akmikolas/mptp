@@ -9,8 +9,15 @@ import (
 )
 
 const (
-	// transportTypeReality is the only transport that exists today.
+	// transportTypeReality borrows the TLS handshake of a real site. The
+	// certificate it presents to the client cannot be verified against a
+	// public CA, so a home ISP that checks the chain throttles it.
 	transportTypeReality = "reality"
+
+	// transportTypeTLS serves a certificate of the operator's own domain.
+	// The chain verifies, so the traffic looks like an ordinary visit to
+	// that domain and keeps the bandwidth the ISP allows.
+	transportTypeTLS = "tls"
 
 	// defaultFingerprint is the TLS fingerprint the bridge impersonates
 	// when the config does not name one. Chrome is the most common one
@@ -48,6 +55,18 @@ func validateServerTransport(t Transport) error {
 	if t.ServerName == "" {
 		return fmt.Errorf("server.transport.server_name must not be empty")
 	}
+	if t.Type == transportTypeTLS {
+		// The "tls" transport serves the operator's own certificate, so
+		// it needs the certificate and its key instead of a borrowed
+		// site and a REALITY key pair.
+		if t.CertificateFile == "" {
+			return fmt.Errorf("server.transport.certificate_file must not be empty")
+		}
+		if t.KeyFile == "" {
+			return fmt.Errorf("server.transport.key_file must not be empty")
+		}
+		return nil
+	}
 	if t.Dest == "" {
 		return fmt.Errorf("server.transport.dest must not be empty")
 	}
@@ -75,6 +94,11 @@ func validateClientTransport(t Transport) error {
 	}
 	if t.ServerName == "" {
 		return fmt.Errorf("client.transport.server_name must not be empty")
+	}
+	if t.Type == transportTypeTLS {
+		// The client verifies the relay's certificate against the public
+		// CAs, so it needs nothing but the name to expect it under.
+		return nil
 	}
 	if err := validateRealityKey("client.transport.public_key", t.PublicKey); err != nil {
 		return err
@@ -116,7 +140,7 @@ func validateLoopback(field, addr string) error {
 // to some other transport, because the fallback would look like a working
 // setup while the traffic takes a path nobody asked for.
 func validateTransportType(prefix, transportType string) error {
-	if transportType != transportTypeReality {
+	if transportType != transportTypeReality && transportType != transportTypeTLS {
 		return fmt.Errorf("%s.transport.type: unsupported transport type %q", prefix, transportType)
 	}
 	return nil
