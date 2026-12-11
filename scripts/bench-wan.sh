@@ -264,16 +264,22 @@ run_scenario() {
 		"http://127.0.0.1:$METRICS_PORT" "$concurrency" | sed -n '/── 实测/,$p'
 
 	# 每条通道连接搬了多少字节：这是「数据到底摊到了几条通道上」的直接证据。
+	#
+	# 方向要说清楚：这条链路上**数据是家里侧推回中继的**——桥侧去连本地服务，
+	# 把响应推回中继，中继再交给用户。所以大块的数据在「上行」（桥→中继），
+	# 下行只有请求和几个命令。峰值也按上行算，那才是承载业务数据的那个方向。
 	echo "── 通道连接各自搬的字节（限速代理统计）────────────"
-	grep '^SNAP ' "$proxy_log" 2>/dev/null | awk 'NR % 4 == 1 { print }' | head -30
+	echo "   方向：up = 桥侧→中继（业务数据走这边），down = 中继→桥侧（请求）"
 	grep '^SNAP ' "$proxy_log" 2>/dev/null | awk '
-		{ n = $2; sub("conns=", "", n); total = $3; sub("down_total=", "", total);
-		  mx = $4; sub("down_max=", "", mx);
-		  if (total + 0 > bestTotal) { bestTotal = total + 0; bestN = n + 0; bestMax = mx + 0 } }
+		{ n = $2; sub("conns=", "", n)
+		  upTotal = $5; sub("up_total=", "", upTotal)
+		  upMax = $6; sub("up_max=", "", upMax)
+		  downTotal = $3; sub("down_total=", "", downTotal)
+		  if (upTotal + 0 > bestUp) { bestUp = upTotal + 0; bestN = n + 0; bestMax = upMax + 0; bestDown = downTotal + 0 } }
 		END {
-			if (bestTotal == 0) { print "（没有统计到）"; exit }
-			printf "峰值：%s 条连接同时在跑，合计下行 %.1f MiB，单条最多 %.1f MiB\n",
-				bestN, bestTotal / 1048576, bestMax / 1048576
+			if (bestUp == 0) { print "（没有统计到）"; exit }
+			printf "峰值：%s 条连接同时在跑，合计上行 %.1f MiB（下行 %.1f MiB），单条最多上行 %.1f MiB\n",
+				bestN, bestUp / 1048576, bestDown / 1048576, bestMax / 1048576
 		}'
 
 	kill "$relay_pid" "$bridge_pid" "$throttle_pid" 2>/dev/null || true
