@@ -31,9 +31,14 @@ func TestPoolIsLimitedToPoolSize(t *testing.T) {
 	}
 }
 
-// A channel that is faster than the worst one in a full pool takes its
-// place: the pool keeps the best channels, not the first ones.
-func TestFasterChannelReplacesTheWorstInAFullPool(t *testing.T) {
+// A full pool drops the new channel, even a faster one.
+//
+// The channels in the pool carry live traffic. Dropping one of them would
+// make the bridge reconnect, which would bring another channel that is
+// dropped in turn: the pool would churn forever. The bridge opens as many
+// channels as the pool holds, so a full pool means the channels in it are
+// the ones the bridge wants.
+func TestFullPoolDropsTheNewChannel(t *testing.T) {
 	s := New(&config.Server{PoolSize: 2}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	s.addChannel(testChannel(1, 50, 20*time.Millisecond, 0))
@@ -47,8 +52,8 @@ func TestFasterChannelReplacesTheWorstInAFullPool(t *testing.T) {
 	for _, ch := range s.chans {
 		ids = append(ids, ch.id)
 	}
-	if len(ids) != 2 || ids[0] != 1 || ids[1] != 3 {
-		t.Fatalf("pool holds the channels %v, want [1 3]", ids)
+	if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("pool holds the channels %v, want [1 2]", ids)
 	}
 }
 

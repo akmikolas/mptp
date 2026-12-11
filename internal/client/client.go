@@ -119,7 +119,13 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 	if err := protocol.WriteFrame(conn, protocol.TypeHello, protocol.BuildHello(c.cfg.Token, nonce)); err != nil {
 		return err
 	}
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	// The relay answers the hello right away, but the ping and the probe
+	// that follow it wait for their turn: the relay measures one channel
+	// at a time so that the channels do not compete for the same uplink.
+	// A handshake therefore has to outlast the queue of the probes that
+	// are already running, which is why the budget is the dial timeout
+	// and not a fixed ten seconds.
+	_ = conn.SetDeadline(time.Now().Add(c.cfg.DialTimeout()))
 	typ, payload, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return fmt.Errorf("hello: %w", err)
@@ -136,7 +142,7 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 	//
 	// Refresh the deadline first: the auth reply may have eaten a good part
 	// of the handshake budget and the ping/probe frames are still in flight.
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(c.cfg.DialTimeout()))
 	n, pings, err := readHandshake(conn)
 	if err != nil {
 		return err

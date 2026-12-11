@@ -394,18 +394,16 @@ func (s *Server) addChannel(ch *Channel) {
 	// would stay in it: the relay would then hand out channels that are
 	// already gone.
 	if max := s.cfg.PoolSize; max > 0 && len(s.chans) >= max {
-		worst := s.worstLocked()
-		if worst == nil || ch.RateMbps() <= worst.RateMbps() {
-			s.mu.Unlock()
-			s.dropChannel(ch, "pool is full")
-			return
-		}
-		// The new channel is the better one: it takes the place of the
-		// worst channel in the pool.
-		s.removeChannelLocked(worst)
+		// The pool is full. The new channel is dropped, not swapped for
+		// one that is already in the pool: the channels in the pool carry
+		// live traffic, and dropping one of them would make the bridge
+		// reconnect, which would bring another channel that is dropped
+		// in turn. The bridge opens as many channels as the pool holds,
+		// so a full pool means the channels in it are the ones the
+		// bridge wants.
 		s.mu.Unlock()
-		s.dropChannel(worst, "replaced by a faster channel")
-		s.mu.Lock()
+		s.dropChannel(ch, "pool is full")
+		return
 	}
 	s.chans = append(s.chans, ch)
 	s.broadcastLocked()

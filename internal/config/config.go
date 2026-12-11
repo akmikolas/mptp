@@ -262,7 +262,12 @@ func (c *Client) ApplyDefaults() {
 		c.ReconnectBackoffMS = 500
 	}
 	if c.DialTimeoutSeconds <= 0 {
-		c.DialTimeoutSeconds = 10
+		// The handshake has to outlast the queue of the throughput probes
+		// that the relay runs one after the other: with a pool of eight
+		// channels that queue is around ten seconds. Ten seconds was
+		// just enough to make the last channels of a pool give up and
+		// reconnect, which never filled the pool.
+		c.DialTimeoutSeconds = 30
 	}
 	if c.StaggerMS < 0 {
 		c.StaggerMS = 0
