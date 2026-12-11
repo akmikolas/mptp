@@ -20,6 +20,50 @@ stagger_ms = 150
 reconnect_backoff_ms = 500
 dial_timeout_seconds = 10
 
+# ---------------------------------------------------------------------------
+# 内置 REALITY 传输（可选，默认关闭）
+# ---------------------------------------------------------------------------
+# 启用后：Xray 内核直接编在 mptp 二进制里，家里和中继都不用再单独跑一个
+# Xray 进程、也不用再维护第二份 Xray 配置——整个部署变成 frp 那种
+# 「一个二进制 + 一份 TOML」。
+#
+# 启用时注意三点：
+#   1. 上面的 server_addr 要改成中继的**公开地址**（也就是中继 [transport].listen
+#      的那个地址，比如 "203.0.113.10:443"）。内置传输用它去连中继，
+#      不是通道监听端口。
+#   2. 上面那行 socks5 **不用写**：内置传输自带一个进程内 SOCKS5（只监听
+#      127.0.0.1 的临时端口），mptp 会自动改用它。外置 Xray 才需要写 socks5。
+#   3. 两端的 token 必须一致——REALITY 需要的 VLESS UUID 由 token 派生
+#      （config.UUIDFromToken），不用单独配 UUID，只维护一个密钥。
+#
+# 启用步骤：
+#   1. 在中继上执行 `mptp keygen`，拿到 private_key / public_key / short_id；
+#   2. public_key 和 short_id 写进本文件；
+#   3. private_key 和 short_id 写进 server.toml（中继侧）。
+#
+# 字段说明：
+#   type         目前只有 "reality"
+#   server_name  SNI，两端必须完全一致
+#   public_key   中继 REALITY 私钥对应的公钥（`mptp keygen` 生成）
+#   short_id     两端必须完全一致的短 ID：hex、偶数长度、不超过 16 个字符
+#   fingerprint  模拟的 TLS 指纹，默认 "chrome"
+#   target       bridge 在隧道里请求的地址，默认 "127.0.0.1:19201"（中继的
+#                通道监听地址）。中继跑内置传输时，内置传输会把所有连接
+#                重定向到它自己的通道监听器，这个值会被忽略；只有中继跑
+#                **外置 Xray** 时它才起作用（那时它必须等于中继
+#                channel_listen 的地址）。
+#
+# 启用方法：把下面 [transport] 段的每一行 "# " 去掉，然后填上 keygen 的值。
+# 详细说明见 docs/TRANSPORT.md。
+
+# [transport]
+# type = "reality"
+# server_name = "www.bing.com"
+# public_key = "..."
+# short_id = "..."
+# fingerprint = "chrome"
+# target = "127.0.0.1:19201"
+
 # Declare every local service exactly as the server names its listener.
 [[proxies]]
 name = "pve"

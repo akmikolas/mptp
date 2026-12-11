@@ -14,8 +14,8 @@
                 │  listener: 127.0.0.1:19200               │
                 │      │ 选一条"快"通道                    │
                 │      ▼                                    │
-                │  channel pool: [REALITY 加密 TCP] x N ◄──┼── 通过本地 Xray SOCKS5
-                │      │ smux 多路复用                      │   并发建立 N 条通道
+                │  channel pool: [REALITY 加密 TCP] x N ◄──┼── 内置 REALITY 传输
+                │      │ smux 多路复用                      │   （进程内 SOCKS5）
                 │      ▼                                    │
                 └──► OPEN <proxy-name> ───────────────────► 连接本地服务
                                                              192.168.1.x:port
@@ -46,6 +46,10 @@
 - **复用**：通道通过后包在 smux 会话里（窗口 4MB / 帧 64KB），每条业务连接是一个 smux stream；
 - **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
   server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
+- **内置传输**：REALITY 内核（Xray core v1.260327.0）**直接编进 mptp 二进制**，
+  两端不用再单独跑一个 Xray 进程，也不用再维护第二份 Xray 配置——整个部署形态
+  变成 frp 那种「**一个二进制 + 一份配置**」。通道池里那几条 REALITY 加密 TCP
+  就是内置传输提供的；不启用 `[transport]` 时则退回外置 Xray 的老路径（仍兼容）。
 
 ## 构建
 
@@ -59,7 +63,88 @@ make vet test
 
 ## 快速开始
 
-1. 在家里机器启动 Xray 客户端，暴露本地 SOCKS5（例如 `127.0.0.1:11081`），
+### 方式 A：内置传输（推荐，一个二进制 + 一份配置）
+
+REALITY 内核已经编进 mptp，两端都不用再单独跑 Xray。
+
+1. 在**中继**上生成 REALITY 密钥对和短 ID：
+
+   ```bash
+   mptp keygen
+   # relay side ([transport] of server.toml)
+   private_key = "..."
+   # bridge side ([transport] of client.toml)
+   public_key = "..."
+   # both sides
+   short_id = "..."
+   ```
+
+2. 写两份配置。模板见 `conf/server.example.toml`、`conf/client.example.toml`，
+   把示例里 `[transport]` 段每一行的 `# ` 去掉就是启用内置传输：
+
+   **server.toml**（中继）：
+
+   ```toml
+   channel_listen = "127.0.0.1:19201"   # 内置传输在本机连它，不要暴露公网
+   token = "<两端一致的长随机串>"
+
+   [transport]
+   type = "reality"
+   listen = "0.0.0.0:443"              # REALITY 入站的公开地址
+   server_name = "www.bing.com"         # SNI，两端必须一致
+   dest = "www.bing.com:443"            # 借证书用的真实 HTTPS 站点
+   private_key = "<keygen 的 private_key>"
+   short_id = "<keygen 的 short_id>"     # 两端必须一致
+   fingerprint = "chrome"
+   ```
+
+   **client.toml**（家里）：
+
+   ```toml
+   server_addr = "<中继公网地址>:443"    # = 中继 [transport].listen 的地址
+   token = "<和 server.toml 一致>"        # VLESS UUID 由 token 派生，不用另配
+   # socks5 不用写：内置传输自带一个进程内 SOCKS5
+
+   [transport]
+   type = "reality"
+   server_name = "www.bing.com"          # SNI，两端必须一致
+   public_key = "<keygen 的 public_key>"
+   short_id = "<keygen 的 short_id>"      # 两端必须一致
+   fingerprint = "chrome"
+   target = "127.0.0.1:19201"            # 中继的通道监听地址
+   ```
+
+3. 启动（先中继，后家里）：
+
+   ```bash
+   # 中继
+   mptp server -c /etc/mptp/server.toml
+   # 家里
+   mptp client -c /etc/mptp/client.toml
+   ```
+
+   中继启动时会先探测 `dest` 站点的握手（最多等 15 秒），探测一直没完成会直接
+   报错退出。
+
+4. 验证：
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19200/  # server 侧
+   mptp check -c /etc/mptp/server.toml
+   ```
+
+   通道建立是毫秒级的（实测 2.7ms）：REALITY 的握手形状在启动时就已经预热好，
+   不用把代价留给第一条通道。
+
+字段说明、两端一致性清单、`dest` 站点的要求与排错见 `docs/TRANSPORT.md`。
+
+### 方式 B：外置 Xray（旧方式，仍然兼容）
+
+配置里不写 `[transport]` 就是这条路径：家里另外跑一个 Xray REALITY 客户端暴露
+本地 SOCKS5，中继另外跑一个 Xray REALITY 入站把连接转到通道监听器，
+mptp 两端之间走普通 TCP 通道。
+
+1. 家里机器启动 Xray 客户端，暴露本地 SOCKS5（例如 `127.0.0.1:11081`），
    通过 REALITY 连接 HK 的入站；
 2. HK：
 
@@ -67,7 +152,7 @@ make vet test
    mptp server -c /etc/mptp/server.toml
    ```
 
-3. 家里：
+3. 家里（client.toml 里要写 `socks5 = "127.0.0.1:11081"`）：
 
    ```bash
    mptp client -c /etc/mptp/client.toml
@@ -87,7 +172,7 @@ make vet test
 | 服务端 | 说明 |
 |---|---|
 | `channel_listen` | 通道监听地址（**不要公网开放**，只允许 relay 本机来源） |
-| `token` | 通道认证 token（HMAC 握手） |
+| `token` | 通道认证 token（HMAC 握手）；**两端必须一致**，REALITY 的 VLESS UUID 也由它派生 |
 | `pool_size` | 期望维持的快通道数量（建议 ≥ 并发连接数/4） |
 | `probe_bytes` / `probe_threshold_mbps` | 探测大小（必须是 256KiB 的整数倍且 ≤ 1MiB）与快通道阈值 |
 | `quick_reject_ms` | 首块探测超过该时长直接判慢（加速预热） |
@@ -96,13 +181,95 @@ make vet test
 | `queue_timeout_seconds` | 无快通道时用户连接排队时长 |
 | `stripe_width` | 一条业务连接摊到几条通道（**默认 1 = 关闭**；2–16 开启条带化） |
 | `[[listeners]]` | nginx upstream 指向的本地端口 → 名字 |
+| `[transport]` | 内置 REALITY 传输段（见下）；**不写 = 关闭内置传输**，退回普通 TCP 通道 |
 
 | 客户端 | 说明 |
 |---|---|
-| `server_addr` | server 通道地址 |
-| `socks5` | 本地 Xray SOCKS5（空 = 直连，仅测试用） |
+| `server_addr` | server 地址；**有 `[transport]` 时写中继的公开地址**（内置传输用它去连中继，不是通道监听端口） |
+| `socks5` | 本地 Xray SOCKS5（空 = 直连，仅测试用）；**有 `[transport]` 时不用写**，内置传输自带进程内 SOCKS5 |
 | `pool_size` | 并发通道数 |
 | `[[proxies]]` | 名字必须与 server 的 listener 一一对应 |
+| `[transport]` | 内置 REALITY 传输段（见下） |
+
+### `[transport]` 字段
+
+| 服务端 `[transport]` | 说明 |
+|---|---|
+| `type` | `"reality"`（目前只有这一种） |
+| `listen` | REALITY 入站对外监听的公开地址，例如 `"0.0.0.0:443"` |
+| `server_name` | SNI，**两端必须一致** |
+| `dest` | 借证书用的真实 HTTPS 站点（`host:port`），要求 TLS 1.3 + X25519 |
+| `private_key` | 中继的 REALITY 私钥（`mptp keygen` 生成） |
+| `short_id` | 两端必须一致的短 ID（hex、偶数长度、≤ 16 字符） |
+| `fingerprint` | 客户端模拟的 TLS 指纹，默认 `"chrome"`（中继侧用不上） |
+
+| 客户端 `[transport]` | 说明 |
+|---|---|
+| `type` | `"reality"`（目前只有这一种） |
+| `server_name` | SNI，**两端必须一致** |
+| `public_key` | 中继 REALITY 私钥对应的公钥 |
+| `short_id` | 两端必须一致的短 ID |
+| `fingerprint` | 模拟的 TLS 指纹，默认 `"chrome"` |
+| `target` | 隧道内请求的地址，默认 `"127.0.0.1:19201"`；**只有中继跑外置 Xray 时才重要** |
+
+完整细节见 `docs/TRANSPORT.md`。
+
+## 内置传输（`[transport]`）
+
+### 为什么现在能做到「一个二进制 + 一份配置」
+
+以前这套部署是**两个进程、两份配置**：家里跑一个 Xray（REALITY 客户端，暴露
+SOCKS5），中继跑一个 Xray（REALITY 入站，把连接转到 mptp 的通道监听），
+mptp 自己只管通道池和选路。除了要装两个东西，Xray 那份配置还得和 mptp 的
+配置对得上（端口、密钥、监听地址），改一个地方容易忘另一个。
+
+现在 REALITY 内核（Xray core v1.260327.0）**编进了 mptp 二进制**，
+传输配置写进 mptp 自己的 TOML：
+
+- **中继**：`[transport]` 段声明 REALITY 入站，内置传输把收到的连接全部重定向到
+  它自己的通道监听器（所以中继不是开放代理）；
+- **家里**：`[transport]` 段声明 REALITY 出站，内置传输自带一个进程内 SOCKS5
+  （只监听 `127.0.0.1` 的临时端口），mptp 的 bridge 代码一行没改——它照样说
+  SOCKS5，只是对面接的是内置传输而不是外部 Xray；
+- 通道探测、smux 复用、选路、条带化这些逻辑**完全不变**，变的只是"通道怎么被
+  建立起来"。
+
+**UUID 不用配**：REALITY 需要的 VLESS UUID 由 mptp 的 `token` 派生
+（`config.UUIDFromToken`）。两端同一个 `token` 就得到同一个 UUID，
+所以**只维护一个密钥**。
+
+### 两端必须一致的东西
+
+| 值 | 中继侧 | 家里侧 |
+|---|---|---|
+| `server_name`（SNI） | `[transport].server_name` | `[transport].server_name` |
+| `short_id` | `[transport].short_id` | `[transport].short_id` |
+| `token`（派生 VLESS UUID） | 顶层 `token` | 顶层 `token` |
+| REALITY 密钥对 | `[transport].private_key` | `[transport].public_key` |
+| `fingerprint` | 用不上 | `[transport].fingerprint` |
+
+另外：中继的 `[transport].listen` 必须和家里 `server_addr` 对得上——
+**`server_addr` 写的是中继的公开地址**（`listen` 那个），不是通道监听端口。
+
+### `dest` 站点的要求
+
+`dest` 是 REALITY **借证书**用的真实 HTTPS 站点，硬性要求：
+
+- 必须支持 **TLS 1.3**；
+- 必须接受 **X25519 系列的 key share**。
+
+不是所有站点都满足——这是 REALITY 自身的约束，不是 mptp 加的。
+中继启动时会**先预检**这个站点（连一下、做一次 TLS 1.3 握手），再等 REALITY
+探测出它的握手形状（最多等 15 秒）；任何一步不通都直接报错退出，不会等到建通道
+时才发现：
+
+```
+server: transport: the site "www.bing.com:443" is not reachable: ...
+server: transport: the site "www.bing.com:443" does not answer with TLS 1.3: ...
+server: transport: the site "www.bing.com:443" did not answer the handshake probe
+```
+
+选站点的办法、常见坑和错误信息对照表见 `docs/TRANSPORT.md`。
 
 ## 协议 v1
 
@@ -161,6 +328,8 @@ relay 侧的重组器对内存有上限：乱序缓存 64MiB（超了说明通�
 ## 设计原则
 
 - **不自己实现加密**：外层用 Xray REALITY（伪装成普通 HTTPS），本项目只做多路选路；
+  REALITY 内核是**直接编进二进制**的第三方内核（Xray core v1.260327.0），
+  mptp 不自己实现任何加密算法；
 - **v1 只做 TCP**：现有隧道全部是 TCP；UDP 预留扩展位，实测裸 UDP 上行未被限速，但暂无需求；
 - **不做开放代理**：server 只能请求 client 已声明的 proxy 名字；通道端口不应暴露公网；
 - **frp 保留**：作为 OOB 与回滚通道。
@@ -227,6 +396,13 @@ mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配�
     （需要给块加"流边界"标记才能安全续传）；
   - ⬜ 可选 mTLS：外层已是 REALITY，收益有限，优先级低；
   - ⬜ 24h 浸泡测试、灰度上生产。
+- **P6（已完成）**：**内置 Xray 传输**——Xray core v1.260327.0 编进二进制，
+  REALITY 传输用 `[transport]` 段声明，**一个二进制 + 一份配置**即可部署，
+  不再需要两端各跑一个 Xray 进程、各维护一份 Xray 配置。
+  VLESS UUID 由 `token` 派生，**只维护一个密钥**；`mptp keygen` 生成密钥对和短 ID；
+  启动时预热握手形状，通道建立是毫秒级的（实测 2.7ms）。
+  外置 Xray 的老路径仍然兼容（不写 `[transport]` 即启用）。
+  细节见 `docs/TRANSPORT.md`。
 
 ## 发布
 
