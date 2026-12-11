@@ -9,6 +9,61 @@ mptp 自己的 TOML 配置。本文讲这块**怎么配、怎么排错**。
 
 ---
 
+## 0. 先选传输类型
+
+`[transport].type` 有两种，**真链路上请用 `tls`**：
+
+| `type` | 证书 | 家宽 → 香港实测（2026-12-11） |
+|---|---|---|
+| **`tls`** | 中继自己域名的**真证书**，客户端验得过 | **38–55 Mbps** |
+| `reality` | 借来的握手，证书对公网 CA **验不过** | 2.6–2.7 Mbps |
+
+原因：家宽的 DPI 会把「证书链验不过」的加密长连接限速，而且限的是这一类流量的
+**总量**——8 条 REALITY 通道加起来还是 2.6 Mbps（探测是串行做的，每条各自测到
+2.9 Mbps，看着像「每流 3 Mbps」，其实是总量 3 Mbps）。
+
+对照组（同样家宽 → 香港，同样时刻）：
+
+```
+SSH（加密但非 TLS）              24-49 Mbps
+TLS @443，证书链有效              74-140 Mbps
+TLS @443，证书验不过（REALITY）    3.3 Mbps
+TLS @7000，证书链有效              2.6-3.4 Mbps
+frp（SSH 隧道，同方向）            1.5 Mbps
+```
+
+**两个条件都要满足才不被限：端口是 443，且证书链验得过。**
+
+### `tls` 的最小配置
+
+```toml
+# 中继侧：监听留在回环，前面用 nginx/haproxy 按 SNI 分流，流量从 443 出去
+[transport]
+type = "tls"
+listen = "127.0.0.1:7003"
+server_name = "mptp.example.com"
+certificate_file = "/etc/letsencrypt/live/example.com/fullchain.pem"
+key_file = "/etc/letsencrypt/live/example.com/privkey.pem"
+
+# 家里侧：只要对上 SNI，证书链由公共 CA 验
+[transport]
+type = "tls"
+server_name = "mptp.example.com"
+fingerprint = "chrome"
+target = "127.0.0.1:19201"
+```
+
+要点：
+
+- 证书用**公共 CA 签的**（Let's Encrypt 等）。自签证书验不过，一样被限速。
+- `tls` **不需要密钥对**，`mptp keygen` 是给 `reality` 用的。
+- 证书**只在启动时读一次**。Xray 的热加载 ticker 会在握手进行时改写证书，
+  是上游的数据竞争；证书续期后重启一次中继即可。
+- 客户端可以用 `pinned_peer_cert_sha256` 固定中继证书的 SHA-256（用私有 CA
+  时才需要；用公共 CA 时留空）。
+
+---
+
 ## 1. 这块是什么
 
 ### 1.1 为什么之前做不到「一个二进制 + 一份配置」
