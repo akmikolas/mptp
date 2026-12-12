@@ -69,6 +69,13 @@ type Transport struct {
 	// (server side only).
 	KeyFile string `toml:"key_file"`
 
+	// Path is the HTTP path the "ws" transport uses (client side only).
+	//
+	// The relay usually sits behind a web server that terminates the TLS
+	// and forwards the WebSocket to the relay, so the path is what tells
+	// the two apart.
+	Path string `toml:"path"`
+
 	// PinnedPeerCertSha256 pins the relay's certificate by the SHA-256 of
 	// its DER bytes (client side only).
 	//

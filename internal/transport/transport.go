@@ -65,6 +65,14 @@ import (
 // which is why TypeTLS exists.
 const TypeReality = "reality"
 
+// TypeWS runs the channel over a WebSocket.
+//
+// The web server in front of the relay terminates the TLS and forwards the
+// WebSocket, so the traffic is an ordinary visit to the operator's own site:
+// the certificate verifies, and the path is what tells the tunnel apart
+// from the rest of the site.
+const TypeWS = "ws"
+
 // TypeTLS serves a certificate of the operator's own domain.
 //
 // The chain verifies, so the connection looks like an ordinary visit to
@@ -124,6 +132,9 @@ type Config struct {
 
 	// KeyFile is the private key that belongs to CertificateFile.
 	KeyFile string
+
+	// Path is the HTTP path the WebSocket is opened on.
+	Path string
 
 	// PinnedPeerCertSha256 pins the relay's certificate by the SHA-256 of
 	// its DER bytes. It is empty when the chain has to verify against the
@@ -186,6 +197,10 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 		}
 		if cfg.KeyFile == "" {
 			return nil, fmt.Errorf("transport: key file must not be empty")
+		}
+	} else if cfg.Type == TypeWS {
+		if cfg.Path == "" {
+			return nil, fmt.Errorf("transport: path must not be empty")
 		}
 	} else {
 		if cfg.Dest == "" {
@@ -329,7 +344,7 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 
 // checkCommon validates the settings both sides need.
 func checkCommon(cfg *Config) error {
-	if cfg.Type != TypeReality && cfg.Type != TypeTLS {
+	if cfg.Type != TypeReality && cfg.Type != TypeTLS && cfg.Type != TypeWS {
 		return fmt.Errorf("transport: unsupported type %q", cfg.Type)
 	}
 	if cfg.ServerName == "" {
@@ -344,11 +359,40 @@ func checkCommon(cfg *Config) error {
 			return fmt.Errorf("transport: short id must not be empty")
 		}
 	}
+	if cfg.Type == TypeWS && cfg.Path == "" {
+		return fmt.Errorf("transport: path must not be empty")
+	}
 	return nil
 }
 
 // serverStreamSettings builds the stream settings of the relay's inbound.
 func serverStreamSettings(cfg *Config) map[string]any {
+	if cfg.Type == TypeWS {
+		// The web server in front of the relay usually terminates the TLS,
+		// and the relay only speaks plain WebSocket on the loopback
+		// interface. When the operator prefers to terminate the TLS
+		// here, the certificate is given and the relay serves it.
+		settings := map[string]any{
+			"network":  "ws",
+			"security": "none",
+			"wsSettings": map[string]any{
+				"path": cfg.Path,
+			},
+		}
+		if cfg.CertificateFile != "" && cfg.KeyFile != "" {
+			settings["security"] = "tls"
+			settings["tlsSettings"] = map[string]any{
+				"certificates": []any{map[string]any{
+					"certificateFile": cfg.CertificateFile,
+					"keyFile":         cfg.KeyFile,
+					"oneTimeLoading":  true,
+				}},
+				"alpn":       []string{"h2", "http/1.1"},
+				"minVersion": "1.2",
+			}
+		}
+		return settings
+	}
 	if cfg.Type == TypeTLS {
 		return map[string]any{
 			"network":  "tcp",
@@ -385,6 +429,42 @@ func serverStreamSettings(cfg *Config) map[string]any {
 
 // clientStreamSettings builds the stream settings of the bridge's outbound.
 func clientStreamSettings(cfg *Config) map[string]any {
+	if cfg.Type == TypeWS {
+		// The client talks TLS to the web server, with the certificate
+		// of the domain the web server serves.
+		//
+		// A fingerprint and a pinned certificate cannot be used together
+		// here: the WebSocket dialer verifies the hostname a second time,
+		// on its own, when it impersonates a browser. That second check
+		// goes to the system trust store and ignores the pin, so a
+		// certificate that only the pin vouches for would be rejected.
+		//
+		// A certificate of a public CA needs neither of the two: the
+		// hostname check alone vouches for it.
+		tlsSettings := map[string]any{
+			"serverName": cfg.ServerName,
+			// A WebSocket upgrade is an HTTP/1.1 thing. Offering h2
+			// as well makes the web server pick h2, and the upgrade
+			// then never happens.
+			"alpn":                 []string{"http/1.1"},
+			"pinnedPeerCertSha256": cfg.PinnedPeerCertSha256,
+		}
+		if cfg.PinnedPeerCertSha256 == "" {
+			tlsSettings["fingerprint"] = cfg.Fingerprint
+		}
+		return map[string]any{
+			"network":     "ws",
+			"security":    "tls",
+			"tlsSettings": tlsSettings,
+			"wsSettings": map[string]any{
+				"path": cfg.Path,
+				// The Host header has to name the domain the web
+				// server serves, so that it picks the right virtual
+				// host.
+				"host": cfg.ServerName,
+			},
+		}
+	}
 	if cfg.Type == TypeTLS {
 		return map[string]any{
 			"network":  "tcp",

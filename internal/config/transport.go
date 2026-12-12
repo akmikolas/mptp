@@ -14,6 +14,11 @@ const (
 	// public CA, so a home ISP that checks the chain throttles it.
 	transportTypeReality = "reality"
 
+	// transportTypeWS runs the channel over a WebSocket. The web server in
+	// front of the relay terminates the TLS and forwards the WebSocket, so
+	// the traffic is an ordinary visit to the operator's own site.
+	transportTypeWS = "ws"
+
 	// transportTypeTLS serves a certificate of the operator's own domain.
 	// The chain verifies, so the traffic looks like an ordinary visit to
 	// that domain and keeps the bandwidth the ISP allows.
@@ -55,6 +60,19 @@ func validateServerTransport(t Transport) error {
 	if t.ServerName == "" {
 		return fmt.Errorf("server.transport.server_name must not be empty")
 	}
+	if t.Type == transportTypeWS {
+		// The "ws" transport is usually served behind a web server that
+		// owns the certificate, so the relay only needs the path. When
+		// the relay terminates the TLS itself, it needs the certificate
+		// as well, and then it needs both halves of it.
+		if t.Path == "" {
+			return fmt.Errorf("server.transport.path must not be empty")
+		}
+		if (t.CertificateFile == "") != (t.KeyFile == "") {
+			return fmt.Errorf("server.transport.certificate_file and key_file must be set together")
+		}
+		return nil
+	}
 	if t.Type == transportTypeTLS {
 		// The "tls" transport serves the operator's own certificate, so
 		// it needs the certificate and its key instead of a borrowed
@@ -94,6 +112,14 @@ func validateClientTransport(t Transport) error {
 	}
 	if t.ServerName == "" {
 		return fmt.Errorf("client.transport.server_name must not be empty")
+	}
+	if t.Type == transportTypeWS {
+		// The client verifies the relay's certificate against the public
+		// CAs, so it needs nothing but the name to expect it under.
+		if t.Path == "" {
+			return fmt.Errorf("client.transport.path must not be empty")
+		}
+		return nil
 	}
 	if t.Type == transportTypeTLS {
 		// The client verifies the relay's certificate against the public
@@ -140,7 +166,8 @@ func validateLoopback(field, addr string) error {
 // to some other transport, because the fallback would look like a working
 // setup while the traffic takes a path nobody asked for.
 func validateTransportType(prefix, transportType string) error {
-	if transportType != transportTypeReality && transportType != transportTypeTLS {
+	if transportType != transportTypeReality && transportType != transportTypeTLS &&
+		transportType != transportTypeWS {
 		return fmt.Errorf("%s.transport.type: unsupported transport type %q", prefix, transportType)
 	}
 	return nil

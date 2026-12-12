@@ -142,6 +142,7 @@ func transportConfig(t config.Transport, token string) *transport.Config {
 		CertificateFile:      t.CertificateFile,
 		KeyFile:              t.KeyFile,
 		PinnedPeerCertSha256: t.PinnedPeerCertSha256,
+		Path:                 t.Path,
 	}
 }
 

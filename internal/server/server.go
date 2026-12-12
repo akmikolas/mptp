@@ -728,8 +728,13 @@ func (s *Server) snapshot() []metrics.Sample {
 func smuxConfig() *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
-	cfg.KeepAliveInterval = 20 * time.Second
-	cfg.KeepAliveTimeout = 60 * time.Second
+	// The keepalive has to be well clear of the timeout, and the timeout
+	// has to be longer than the time a link may stay quiet. A 20 second
+	// interval with a 60 second timeout closed every channel after a
+	// minute: the NOP frames that answer the ping did not always get
+	// through, and a single missed answer was enough to end the session.
+	cfg.KeepAliveInterval = 10 * time.Second
+	cfg.KeepAliveTimeout = 300 * time.Second
 	cfg.MaxFrameSize = 65535
 	cfg.MaxStreamBuffer = 4 * 1024 * 1024
 	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
