@@ -143,10 +143,6 @@ func transportConfig(t config.Transport, token string) *transport.Config {
 		KeyFile:              t.KeyFile,
 		PinnedPeerCertSha256: t.PinnedPeerCertSha256,
 		Path:                 t.Path,
-		XHTTPMode:            t.XHTTPMode,
-
-		XHTTPMaxPostBytes:      t.XHTTPMaxPostBytes,
-		XHTTPMinPostIntervalMS: t.XHTTPMinPostIntervalMS,
 	}
 }
 

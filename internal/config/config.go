@@ -69,55 +69,12 @@ type Transport struct {
 	// (server side only).
 	KeyFile string `toml:"key_file"`
 
-	// Path is the HTTP path the "ws" and "xhttp" transports use (client
-	// side only).
+	// Path is the HTTP path the "ws" transport uses (client side only).
 	//
 	// The relay usually sits behind a web server that terminates the TLS
 	// and forwards the request to the relay, so the path is what tells
 	// the two apart.
 	Path string `toml:"path"`
-
-	// XHTTPMode is the mode the "xhttp" transport runs in (client side
-	// only). It is empty by default, which leaves the choice to Xray.
-	//
-	// The three modes differ in how the two directions travel:
-	//
-	// The three modes differ in how the two directions travel:
-	//
-	//   "packet-up"  the uplink is a series of POST requests, each
-	//                 carrying a piece of the data, and the downlink is a
-	//                 long lived GET whose response carries the data
-	//                 back. Every request is a complete HTTP request,
-	//                 which is what makes the traffic look like ordinary
-	//                 browsing.
-	//   "stream-up"  the uplink is one POST whose body is the data, and
-	//                 the downlink is a long lived GET.
-	//   "stream-one" one POST carries the whole uplink and its response
-	//                 carries the whole downlink.
-	//
-	// Xray picks "packet-up" when the transport is plain TLS, and
-	// "stream-one" when it is REALITY.
-	XHTTPMode string `toml:"xhttp_mode"`
-
-	// XHTTPMaxPostBytes is the largest amount of data the "xhttp"
-	// transport puts in one HTTP request (client side only).
-	//
-	// Every request costs a round trip, so bigger requests mean fewer
-	// round trips and more throughput. It is empty by default, which
-	// leaves Xray's own value (one megabyte) in place.
-	XHTTPMaxPostBytes int `toml:"xhttp_max_post_bytes"`
-
-	// XHTTPMinPostIntervalMS is the shortest time between two HTTP
-	// requests of the "xhttp" transport (client side only).
-	//
-	// It exists to keep the request rate low enough not to look like a
-	// flood. A tunnel that needs the bandwidth pays for it in latency
-	// per request, so a fast link wants this small.
-	//
-	// It is a pointer so that "not mentioned" and "explicitly zero" are
-	// different: not mentioned leaves Xray's own value (thirty
-	// milliseconds) in place, zero removes the limit altogether.
-	XHTTPMinPostIntervalMS *int `toml:"xhttp_min_post_interval_ms"`
 
 	// PinnedPeerCertSha256 pins the relay's certificate by the SHA-256 of
 	// its DER bytes (client side only).
