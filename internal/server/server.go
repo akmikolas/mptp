@@ -68,13 +68,69 @@ type Channel struct {
 	streams atomic.Int32
 	closed  atomic.Bool
 	probing atomic.Bool
+
+	// 被动测速：统计真实业务流量。
+	//
+	// 合成探测在小探测包上不可信——整个包能被 smux 的接收缓冲区吞掉
+	// （MaxStreamBuffer 4 MiB vs 探测 1 MiB），tailRate() 算出的
+	// tailElapsed 趋近 0，速率虚高且无规律。被动测速统计的是真实负载的
+	// 字节数除以真实耗时，没有这个问题。
+	//
+	// 计数放在 smux 之下的原始 conn 上（见 countingConn），这样 plain 和
+	// striped 两条数据路径都覆盖得到，不用在两个地方各加一次。
+	counter     *byteCounter
+	passiveMbps atomic.Uint64 // math.Float64bits，最近一次被动算出的 Mbps
+	passiveAt   atomic.Int64  // 最近一次被动更新的 unix nano
 }
+
+// byteCounter 统计一条通道上真实经过的字节数。
+type byteCounter struct {
+	rx atomic.Uint64 // 从隧道读出（桥侧 → 用户）
+	tx atomic.Uint64 // 写入隧道（用户 → 桥侧）
+}
+
+// countingConn 在 smux 之下统计字节数。
+//
+// 放在这一层而不是 io.Copy 那一层，是因为条带化把一条业务连接拆到了多条
+// 通道上，如果按 stream 计数，每条通道只能看到自己那一份，算出来的不是
+// 通道的真实吞吐。原始 conn 上的字节数才是。
+type countingConn struct {
+	net.Conn
+	c *byteCounter
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.c.rx.Add(uint64(n))
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.c.tx.Add(uint64(n))
+	return n, err
+}
+// passiveTTL 是被动速率的最长有效期。
+//
+// 超过这个时间没有业务流量，被动速率就不能代表通道当前的能力了
+// （通道可能已经退化），此时退回合成探测的读数。
+const passiveTTL = 90 * time.Second
 
 // SetRateMbps stores the last measured throughput.
 func (c *Channel) SetRateMbps(v float64) { c.rates.Store(math.Float64bits(v)) }
 
-// RateMbps returns the last measured throughput.
-func (c *Channel) RateMbps() float64 { return math.Float64frombits(c.rates.Load()) }
+// RateMbps returns the throughput used for routing.
+//
+// 优先用被动测速——它统计真实业务流量，不受 smux 接收缓冲区影响。
+// 只有在这个通道最近没有业务流量（被动速率过期）时，才退回合成探测的数字。
+func (c *Channel) RateMbps() float64 {
+	if time.Since(time.Unix(0, c.passiveAt.Load())) < passiveTTL {
+		if v := math.Float64frombits(c.passiveMbps.Load()); v > 0 {
+			return v
+		}
+	}
+	return math.Float64frombits(c.rates.Load())
+}
 
 // SetRTT stores the last measured round-trip time.
 func (c *Channel) SetRTT(d time.Duration) { c.rtt.Store(int64(d)) }
@@ -194,6 +250,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	go s.reprobeLoop(ctx)
+	go s.passiveLoop(ctx)
 
 	<-ctx.Done()
 	s.log.Info("shutting down")
@@ -260,12 +317,13 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	sess, err := smux.Server(conn, smuxConfig())
+	counter := &byteCounter{}
+	sess, err := smux.Server(&countingConn{Conn: conn, c: counter}, smuxConfig())
 	if err != nil {
 		conn.Close()
 		return
 	}
-	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess}
+	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess, counter: counter}
 	ch.SetRateMbps(rateMbps)
 	if rtt <= 0 {
 		// The bridge did not answer the ping, so the round-trip time is
@@ -551,6 +609,76 @@ func (s *Server) reprobeLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.reprobeAll()
+		}
+	}
+}
+
+// passiveSampleInterval 是被动测速的采样周期。
+//
+// 10 秒足够让一次大传输体现出稳态速率，又不会让选路用上过期的数字。
+const passiveSampleInterval = 10 * time.Second
+
+// passiveLoop 周期性把每条通道的字节增量换算成速率。
+//
+// 这是合成探测的替代品，也是选路真正可用的前提：探测包只有 1 MiB，
+// 而 smux 的接收缓冲区有 4 MiB，整个探测会被缓冲区吞掉，tailRate() 的
+// tailElapsed 趋近 0，速率虚高且无规律（实测报告 20–310 Mbps，而真实
+// 只有 11–34 Mbps）。速率是噪声时，pickScore 也是噪声，「选最快的通道」
+// 实际退化成随机挑。
+//
+// 被动测速统计真实业务流量，不存在被缓冲区欺骗的问题。
+func (s *Server) passiveLoop(ctx context.Context) {
+	t := time.NewTicker(passiveSampleInterval)
+	defer t.Stop()
+
+	prev := make(map[uint64][2]uint64)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+
+		s.mu.Lock()
+		chans := append([]*Channel(nil), s.chans...)
+		s.mu.Unlock()
+
+		alive := make(map[uint64]struct{}, len(chans))
+		for _, ch := range chans {
+			alive[ch.id] = struct{}{}
+			if ch.counter == nil {
+				continue
+			}
+			rx, tx := ch.counter.rx.Load(), ch.counter.tx.Load()
+			p, ok := prev[ch.id]
+			prev[ch.id] = [2]uint64{rx, tx}
+			if !ok {
+				// 第一次见到这条通道：只记录基线，下一次才有增量。
+				continue
+			}
+			if rx < p[0] || tx < p[1] {
+				// 计数器只增不减；回绕或 id 被复用时丢弃这次样本。
+				continue
+			}
+			delta := (rx - p[0]) + (tx - p[1])
+			if delta == 0 {
+				// 这个周期没有流量：保留上一次的读数，让它自然过期。
+				continue
+			}
+			mbps := float64(delta) * 8 / passiveSampleInterval.Seconds() / 1e6
+			// 指数平滑：单次采样有突发，平滑之后才是能用来比较的稳态速率。
+			if old := math.Float64frombits(ch.passiveMbps.Load()); old > 0 {
+				mbps = 0.6*mbps + 0.4*old
+			}
+			ch.passiveMbps.Store(math.Float64bits(mbps))
+			ch.passiveAt.Store(time.Now().UnixNano())
+			s.log.Debug("passive rate", "channel", ch.id, "mbps", mbps)
+		}
+		// 已经移出池的通道不再保留基线，避免 map 无限增长。
+		for id := range prev {
+			if _, ok := alive[id]; !ok {
+				delete(prev, id)
+			}
 		}
 	}
 }
