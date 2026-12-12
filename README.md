@@ -430,7 +430,48 @@ scripts/bench.sh http://127.0.0.1:19200/big.bin http://127.0.0.1:9911 [并发数
 输出吞吐、耗时，以及中继侧的通道状态（健康通道数、每通道 RTT、每通道速率、
 条带宽度、丢弃的慢通道数）。
 
-### 真实家宽链路实测（2026-12-11）
+### 三种传输类型怎么选
+
+| type | 长什么样 | 适合 |
+|---|---|---|
+| `tls` | 中继自己终结 TLS，用自己的域名和真证书 | 自己的域名，愿意单独开一个 SNI |
+| `ws` | TLS 由前面的 web 服务器终结，隧道藏在站点的某个路径后面 | 想把隧道藏在现有站点里 |
+| `reality` | 借用第三方的 TLS 握手 | 没有自己的域名 |
+
+`ws` 从外面看就是一次普通的 HTTPS 访问：证书验得过，路径混在站点自己的
+路径里，主动探测只会看到那个站点。代价是 TLS 的终结要交给 web 服务器，
+所以中继前面得有一个（nginx、caddy 都行）。
+
+```toml
+# 中继：只说明文 WebSocket，TLS 交给前面的 web 服务器
+[transport]
+type = "ws"
+listen = "127.0.0.1:7003"
+server_name = "mptp.example.com"
+path = "/mptp-tunnel"
+
+# 桥侧：直连那个 web 服务器的 443
+[transport]
+type = "ws"
+server_name = "mptp.example.com"
+path = "/mptp-tunnel"
+```
+
+web 服务器那边要把这个路径转给中继（nginx）：
+
+```nginx
+location = /mptp-tunnel {
+    proxy_pass http://127.0.0.1:7003;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+}
+```
+
+## 真实家宽链路实测（2026-12-11）
 
 在家宽侧 ↔ 香港的真实链路上实测（家宽 → 香港方向，上行）。
 
@@ -449,6 +490,9 @@ scripts/bench.sh http://127.0.0.1:19200/big.bin http://127.0.0.1:9911 [并发数
 | 纯 TCP @7000（压根没有 TLS） | **2.0–11.0 Mbps** |
 | SSH @22 | **8.8–48 Mbps** |
 | frp（SSH 隧道，同方向） | **1.5 Mbps** |
+
+`ws` 传输（藏在 nginx 后面，用站点自己的证书）实测同样不限速：单连接
+**46–63 Mbps**，8 条通道条带化 **52.6 Mbps**，160 秒零断连。
 
 链路本身是干净的：到香港 **0% 丢包、RTT 37.5 ms、抖动 ±0.4 ms**。所以那几兆
 不是拥塞，是**按流量形态限速**。不限速的条件是**两个都要满足**：
