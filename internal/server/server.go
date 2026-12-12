@@ -733,7 +733,11 @@ func smuxConfig() *smux.Config {
 	// interval with a 60 second timeout closed every channel after a
 	// minute: the NOP frames that answer the ping did not always get
 	// through, and a single missed answer was enough to end the session.
-	cfg.KeepAliveInterval = 10 * time.Second
+	//
+	// The interval also has to be shorter than the time a middlebox on
+	// the path lets an idle connection live. On a home link that is
+	// about ten seconds, so five keeps the traffic from looking idle.
+	cfg.KeepAliveInterval = 5 * time.Second
 	cfg.KeepAliveTimeout = 300 * time.Second
 	cfg.MaxFrameSize = 65535
 	cfg.MaxStreamBuffer = 4 * 1024 * 1024
