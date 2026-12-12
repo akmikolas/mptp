@@ -78,7 +78,17 @@ metrics_listen = "127.0.0.1:9911"
 #   short_id     两端必须完全一致的短 ID：hex、偶数长度、不超过 16 个字符
 #   fingerprint  客户端模拟的 TLS 指纹，默认 "chrome"（中继侧用不上）
 #
-# 启用方法：把下面 [transport] 段的每一行 "# " 去掉，然后填上 keygen 的值。
+# 启用方法：把下面 # xhttp：数据走一串普通的 HTTP 请求，比 WebSocket 更难被深度包检测认出来。
+# 代价是带宽：实测比 "ws" 慢一个数量级（每个数据块都要付一次 HTTP 往返）。
+# [transport]
+# type = "xhttp"
+# server_name = "mptp.example.com"
+# path = "/mptp-xhttp"
+# xhttp_mode = "packet-up"          # 留空则由 Xray 选（TLS 下是 packet-up）
+# xhttp_max_post_bytes = 1000000     # 每个请求带多少数据
+# xhttp_min_post_interval_ms = 30    # 两个请求之间最少隔多久
+
+[transport] 段的每一行 "# " 去掉，然后填上 keygen 的值。
 # 详细说明见 docs/TRANSPORT.md。
 
 # 走真证书（推荐）：中继在自己域名的证书上做 TLS，客户端验得过证书链。

@@ -50,3 +50,9 @@ require (
 	gvisor.dev/gvisor v0.0.0-20260122175437-89a5d21be8f0 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
+
+// The released Xray core has a data race in the XHTTP client: the response
+// body is published to the reader without synchronisation, so the race
+// detector fires on every XHTTP connection. The fix is on the upstream main
+// branch but not in a release yet, so the patched copy is used from here.
+replace github.com/xtls/xray-core => ./third_party/xray-core

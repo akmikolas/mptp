@@ -11,8 +11,24 @@ mptp 自己的 TOML 配置。本文讲这块**怎么配、怎么排错**。
 
 ## 0. 先选传输类型
 
-三种：`tls`（中继自己终结 TLS）、`ws`（TLS 交给前面的 web 服务器，隧道
-藏在站点路径后面）、`reality`（借用第三方的 TLS 握手）。
+四种：`tls`（中继自己终结 TLS）、`ws`（TLS 交给前面的 web 服务器，隧道
+藏在站点路径后面）、`xhttp`（同 `ws`，但数据走一串普通的 HTTP 请求）、
+`reality`（借用第三方的 TLS 握手）。
+
+### 「xhttp」的要点
+
+- 客户端的 ALPN 必须正好是 `["h2"]`：Xray 用 ALPN 决定用哪个 HTTP 版本，
+  列表里出现 `http/1.1` 就会走 HTTP/1.1，而 XHTTP 的模式是按 HTTP/2 设计的。
+- nginx 那边要 `http2 on;`（客户端与 nginx 之间是 h2）、`proxy_http_version
+  1.1;`（nginx 与后端之间）、`proxy_request_buffering off;`（请求体是流，
+  缓冲会让每个请求多等一个往返）、`proxy_buffering off;`（响应也是流）。
+- nginx 默认只收 1 MB 的请求体，而 XHTTP 每个 POST 正好是 1 MB，于是每个
+  请求都会被拒；要 `client_max_body_size 0;`。
+- 服务端与客户端的模式要么都写、要么都不写。写了 `stream-up` 而另一端是
+  `auto`，隧道就建不起来。
+- 两个调优项：`xhttp_max_post_bytes`（每个请求带多少数据）与
+  `xhttp_min_post_interval_ms`（两个请求之间最少隔多久）。它们**不能**提高
+  带宽：瓶颈是每个请求的首字节延迟，不是请求的大小或频率。
 
 ### 「ws」的要点
 

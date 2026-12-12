@@ -41,6 +41,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -79,6 +80,16 @@ const TypeWS = "ws"
 // that domain and keeps the bandwidth the ISP allows.
 const TypeTLS = "tls"
 
+// TypeXHTTP runs the channel over XHTTP, the successor of the WebSocket
+// transport.
+//
+// The traffic is a series of ordinary HTTP requests rather than one
+// connection that stays open for hours, which is what makes it harder for
+// a middlebox to recognise. The web server in front of the relay
+// terminates the TLS and forwards the requests, so the tunnel looks like
+// ordinary browsing of the operator's own site.
+const TypeXHTTP = "xhttp"
+
 const (
 	// detectionTimeout is how long the relay waits for the REALITY server
 	// to learn the handshake shape of the site it borrows from.
@@ -92,6 +103,17 @@ const (
 // configuration does not say otherwise. It is the one a current Chrome
 // sends, so the traffic looks like a browser.
 const DefaultFingerprint = "chrome"
+
+// logLevel is how much the embedded Xray says. The default is quiet, but
+// the level can be raised with MPTP_XRAY_LOGLEVEL to see what the
+// transport is doing.
+var logLevel = "warning"
+
+func init() {
+	if v := os.Getenv("MPTP_XRAY_LOGLEVEL"); v != "" {
+		logLevel = v
+	}
+}
 
 // Config describes a REALITY transport.
 type Config struct {
@@ -135,6 +157,20 @@ type Config struct {
 
 	// Path is the HTTP path the WebSocket is opened on.
 	Path string
+
+	// XHTTPMode is the mode the TypeXHTTP transport runs in. An empty
+	// mode leaves the choice to Xray.
+	XHTTPMode string
+
+	// XHTTPMaxPostBytes is the largest amount of data the TypeXHTTP
+	// transport puts in one HTTP request. Zero leaves Xray's own value
+	// (one megabyte) in place.
+	XHTTPMaxPostBytes int
+
+	// XHTTPMinPostIntervalMS is the shortest time between two HTTP
+	// requests of the TypeXHTTP transport. A negative value leaves
+	// Xray's own behaviour in place.
+	XHTTPMinPostIntervalMS *int
 
 	// PinnedPeerCertSha256 pins the relay's certificate by the SHA-256 of
 	// its DER bytes. It is empty when the chain has to verify against the
@@ -202,6 +238,13 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 		if cfg.Path == "" {
 			return nil, fmt.Errorf("transport: path must not be empty")
 		}
+	} else if cfg.Type == TypeXHTTP {
+		if cfg.Path == "" {
+			return nil, fmt.Errorf("transport: path must not be empty")
+		}
+		if (cfg.CertificateFile == "") != (cfg.KeyFile == "") {
+			return nil, fmt.Errorf("transport: certificate file and key file must be set together")
+		}
 	} else {
 		if cfg.Dest == "" {
 			return nil, fmt.Errorf("transport: dest must not be empty")
@@ -237,7 +280,7 @@ func NewServer(cfg *Config, channelTarget string) (*Transport, error) {
 		// The access log would print one line per accepted connection and
 		// drown the log of the process that embeds it. The errors still go
 		// to stderr, where they belong.
-		"log": map[string]any{"loglevel": "warning", "access": "none"},
+		"log": map[string]any{"loglevel": logLevel, "access": "none"},
 		"inbounds": []any{map[string]any{
 			"tag":      "transport-in",
 			"listen":   host,
@@ -310,7 +353,7 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 		// The access log would print one line per accepted connection and
 		// drown the log of the process that embeds it. The errors still go
 		// to stderr, where they belong.
-		"log": map[string]any{"loglevel": "warning", "access": "none"},
+		"log": map[string]any{"loglevel": logLevel, "access": "none"},
 		"inbounds": []any{map[string]any{
 			"tag":      "socks-in",
 			"listen":   "127.0.0.1",
@@ -344,7 +387,7 @@ func NewClient(cfg *Config, tunnelTarget string) (*Transport, error) {
 
 // checkCommon validates the settings both sides need.
 func checkCommon(cfg *Config) error {
-	if cfg.Type != TypeReality && cfg.Type != TypeTLS && cfg.Type != TypeWS {
+	if cfg.Type != TypeReality && cfg.Type != TypeTLS && cfg.Type != TypeWS && cfg.Type != TypeXHTTP {
 		return fmt.Errorf("transport: unsupported type %q", cfg.Type)
 	}
 	if cfg.ServerName == "" {
@@ -362,6 +405,16 @@ func checkCommon(cfg *Config) error {
 	if cfg.Type == TypeWS && cfg.Path == "" {
 		return fmt.Errorf("transport: path must not be empty")
 	}
+	if cfg.Type == TypeXHTTP {
+		if cfg.Path == "" {
+			return fmt.Errorf("transport: path must not be empty")
+		}
+		switch cfg.XHTTPMode {
+		case "", "packet-up", "stream-up", "stream-one":
+		default:
+			return fmt.Errorf("transport: unsupported xhttp mode %q", cfg.XHTTPMode)
+		}
+	}
 	return nil
 }
 
@@ -378,6 +431,35 @@ func serverStreamSettings(cfg *Config) map[string]any {
 			"wsSettings": map[string]any{
 				"path": cfg.Path,
 			},
+		}
+		if cfg.CertificateFile != "" && cfg.KeyFile != "" {
+			settings["security"] = "tls"
+			settings["tlsSettings"] = map[string]any{
+				"certificates": []any{map[string]any{
+					"certificateFile": cfg.CertificateFile,
+					"keyFile":         cfg.KeyFile,
+					"oneTimeLoading":  true,
+				}},
+				"alpn":       []string{"h2", "http/1.1"},
+				"minVersion": "1.2",
+			}
+		}
+		return settings
+	}
+	if cfg.Type == TypeXHTTP {
+		// The relay answers plain HTTP requests when it sits behind a
+		// web server that owns the certificate. Xray's HTTP server
+		// speaks both HTTP/1.1 and cleartext HTTP/2, so the web server
+		// in front can talk either way.
+		settings := map[string]any{
+			"network":  "xhttp",
+			"security": "none",
+			"xhttpSettings": map[string]any{
+				"path": cfg.Path,
+			},
+		}
+		if cfg.XHTTPMode != "" {
+			settings["xhttpSettings"].(map[string]any)["mode"] = cfg.XHTTPMode
 		}
 		if cfg.CertificateFile != "" && cfg.KeyFile != "" {
 			settings["security"] = "tls"
@@ -464,6 +546,54 @@ func clientStreamSettings(cfg *Config) map[string]any {
 				"host": cfg.ServerName,
 			},
 		}
+	}
+	if cfg.Type == TypeXHTTP {
+		// The client talks TLS to the web server, with the certificate
+		// of the domain the web server serves.
+		//
+		// The ALPN has to be exactly "h2": Xray picks the HTTP version
+		// from it, and an "http/1.1" in the list would make it use
+		// HTTP/1.1, which the XHTTP modes are not built around.
+		//
+		// A fingerprint and a pinned certificate cannot be used together
+		// here, for the same reason as with the WebSocket: the dialer
+		// verifies the hostname a second time, on its own, when it
+		// impersonates a browser, and that second check goes to the
+		// system trust store and ignores the pin.
+		tlsSettings := map[string]any{
+			"serverName": cfg.ServerName,
+			"alpn":       []string{"h2"},
+		}
+		if cfg.PinnedPeerCertSha256 != "" {
+			tlsSettings["pinnedPeerCertSha256"] = cfg.PinnedPeerCertSha256
+		} else {
+			tlsSettings["fingerprint"] = cfg.Fingerprint
+		}
+		settings := map[string]any{
+			"network":     "xhttp",
+			"security":    "tls",
+			"tlsSettings": tlsSettings,
+			"xhttpSettings": map[string]any{
+				"path": cfg.Path,
+				// The Host header has to name the domain the web
+				// server serves, so that it picks the right virtual
+				// host.
+				"host": cfg.ServerName,
+			},
+		}
+		if cfg.XHTTPMode != "" {
+			settings["xhttpSettings"].(map[string]any)["mode"] = cfg.XHTTPMode
+		}
+		// The two knobs below decide how the bandwidth is spent: bigger
+		// requests mean fewer round trips, and a shorter interval means
+		// the requests are not spread out.
+		if cfg.XHTTPMaxPostBytes > 0 {
+			settings["xhttpSettings"].(map[string]any)["scMaxEachPostBytes"] = cfg.XHTTPMaxPostBytes
+		}
+		if cfg.XHTTPMinPostIntervalMS != nil {
+			settings["xhttpSettings"].(map[string]any)["scMinPostsIntervalMs"] = *cfg.XHTTPMinPostIntervalMS
+		}
+		return settings
 	}
 	if cfg.Type == TypeTLS {
 		return map[string]any{

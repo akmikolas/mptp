@@ -24,6 +24,12 @@ const (
 	// that domain and keeps the bandwidth the ISP allows.
 	transportTypeTLS = "tls"
 
+	// transportTypeXHTTP runs the channel over XHTTP, the successor of
+	// the WebSocket transport. The traffic is a series of ordinary HTTP
+	// requests, which is harder for a middlebox to recognise than a
+	// WebSocket that stays open for hours.
+	transportTypeXHTTP = "xhttp"
+
 	// defaultFingerprint is the TLS fingerprint the bridge impersonates
 	// when the config does not name one. Chrome is the most common one
 	// in the wild, so it is the least surprising default.
@@ -70,6 +76,21 @@ func validateServerTransport(t Transport) error {
 		}
 		if (t.CertificateFile == "") != (t.KeyFile == "") {
 			return fmt.Errorf("server.transport.certificate_file and key_file must be set together")
+		}
+		return nil
+	}
+	if t.Type == transportTypeXHTTP {
+		// The "xhttp" transport is served the same way as the "ws" one:
+		// behind a web server that owns the certificate, or with the
+		// relay terminating the TLS itself.
+		if t.Path == "" {
+			return fmt.Errorf("server.transport.path must not be empty")
+		}
+		if (t.CertificateFile == "") != (t.KeyFile == "") {
+			return fmt.Errorf("server.transport.certificate_file and key_file must be set together")
+		}
+		if err := validateXHTTPMode("server.transport.xhttp_mode", t.XHTTPMode); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -121,6 +142,17 @@ func validateClientTransport(t Transport) error {
 		}
 		return nil
 	}
+	if t.Type == transportTypeXHTTP {
+		// The client verifies the relay's certificate against the public
+		// CAs, so it needs nothing but the name to expect it under.
+		if t.Path == "" {
+			return fmt.Errorf("client.transport.path must not be empty")
+		}
+		if err := validateXHTTPMode("client.transport.xhttp_mode", t.XHTTPMode); err != nil {
+			return err
+		}
+		return nil
+	}
 	if t.Type == transportTypeTLS {
 		// The client verifies the relay's certificate against the public
 		// CAs, so it needs nothing but the name to expect it under.
@@ -167,10 +199,23 @@ func validateLoopback(field, addr string) error {
 // setup while the traffic takes a path nobody asked for.
 func validateTransportType(prefix, transportType string) error {
 	if transportType != transportTypeReality && transportType != transportTypeTLS &&
-		transportType != transportTypeWS {
+		transportType != transportTypeWS && transportType != transportTypeXHTTP {
 		return fmt.Errorf("%s.transport.type: unsupported transport type %q", prefix, transportType)
 	}
 	return nil
+}
+
+// validateXHTTPMode checks the mode of the "xhttp" transport.
+//
+// An empty mode is allowed and means "let Xray decide". The names are the
+// ones Xray uses; anything else would be rejected by Xray at startup with a
+// much less helpful message.
+func validateXHTTPMode(field, mode string) error {
+	switch mode {
+	case "", "packet-up", "stream-up", "stream-one":
+		return nil
+	}
+	return fmt.Errorf("%s: unsupported mode %q (want packet-up, stream-up or stream-one)", field, mode)
 }
 
 // validateHostPort checks that an address has the host:port shape.

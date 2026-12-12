@@ -28,7 +28,17 @@ dial_timeout_seconds = 10
 # 「一个二进制 + 一份 TOML」。
 #
 # 启用时注意三点：
-#   1. 上面的 server_addr 要改成中继的**公开地址**（也就是中继 [transport].listen
+#   1. 上面的 server_addr 要改成中继的**公开地址**（也就是中继 # xhttp：数据走一串普通的 HTTP 请求，比 WebSocket 更难被深度包检测认出来。
+# 代价是带宽：实测比 "ws" 慢一个数量级（每个数据块都要付一次 HTTP 往返）。
+# [transport]
+# type = "xhttp"
+# server_name = "mptp.example.com"
+# path = "/mptp-xhttp"
+# xhttp_mode = "packet-up"          # 留空则由 Xray 选（TLS 下是 packet-up）
+# xhttp_max_post_bytes = 1000000     # 每个请求带多少数据
+# xhttp_min_post_interval_ms = 30    # 两个请求之间最少隔多久
+
+[transport].listen
 #      的那个地址，比如 "203.0.113.10:443"）。内置传输用它去连中继，
 #      不是通道监听端口。
 #   2. 上面那行 socks5 **不用写**：内置传输自带一个进程内 SOCKS5（只监听
