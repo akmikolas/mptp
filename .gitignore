@@ -8,3 +8,8 @@ dist/
 conf/*.local.toml
 test/bench/bench
 test/bench/throttle/throttle
+
+# 含真实 IP / 域名 / token 的方案文档：只进私有知识库，不进仓库
+docs/LATENCY-HK.md
+docs/OPTIMIZE-MPTP.md
+docs/SINGLE-BINARY.md
