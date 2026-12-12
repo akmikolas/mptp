@@ -201,7 +201,7 @@ func TestPickManyReturnsDistinctChannelsBestFirst(t *testing.T) {
 		s.addChannel(ch)
 	}
 
-	got, err := s.pickMany(3, time.Second)
+	got, err := s.pickMany("", 3, time.Second)
 	if err != nil {
 		t.Fatalf("pickMany: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestPickManyWaitsForChannels(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		chans, err := s.pickMany(3, 5*time.Second)
+		chans, err := s.pickMany("", 3, 5*time.Second)
 		done <- result{chans, err}
 	}()
 
@@ -263,7 +263,7 @@ func TestPickManyTimesOutWithoutEnoughChannels(t *testing.T) {
 	s.addChannel(testChannel(2, 60, 20*time.Millisecond, 0))
 
 	start := time.Now()
-	if _, err := s.pickMany(3, 100*time.Millisecond); err != ErrNoChannel {
+	if _, err := s.pickMany("", 3, 100*time.Millisecond); err != ErrNoChannel {
 		t.Fatalf("pickMany error = %v, want %v", err, ErrNoChannel)
 	}
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
@@ -283,7 +283,7 @@ func TestPickManyReservesStreamSlots(t *testing.T) {
 		s.addChannel(ch)
 	}
 
-	got, err := s.pickMany(2, time.Second)
+	got, err := s.pickMany("", 2, time.Second)
 	if err != nil {
 		t.Fatalf("pickMany: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestPickManyReleasesSlotsWhenItFails(t *testing.T) {
 	ch := testChannel(1, 90, 20*time.Millisecond, 0)
 	s.addChannel(ch)
 
-	if _, err := s.pickMany(2, 50*time.Millisecond); err != ErrNoChannel {
+	if _, err := s.pickMany("", 2, 50*time.Millisecond); err != ErrNoChannel {
 		t.Fatalf("pickMany error = %v, want %v", err, ErrNoChannel)
 	}
 	if n := ch.streams.Load(); n != 0 {
@@ -315,7 +315,7 @@ func TestPickManySkipsChannelWithoutRate(t *testing.T) {
 	s := newTestServer()
 	s.addChannel(testChannel(1, 0, 20*time.Millisecond, 0))
 
-	if _, err := s.pickMany(1, 50*time.Millisecond); err != ErrNoChannel {
+	if _, err := s.pickMany("", 1, 50*time.Millisecond); err != ErrNoChannel {
 		t.Fatalf("pickMany error = %v, want %v", err, ErrNoChannel)
 	}
 }
@@ -569,7 +569,7 @@ func TestStripedTransferReassemblesResponse(t *testing.T) {
 	}()
 
 	userSide, relaySide := tcpPair(t)
-	go s.handleUserConn("web", relaySide)
+	go s.handleUserConn("web", "", relaySide)
 
 	// The request travels as raw bytes on one of the streams.
 	if _, err := userSide.Write([]byte(request)); err != nil {
@@ -641,7 +641,7 @@ func TestStripeWidthOneUsesThePlainPath(t *testing.T) {
 
 	userSide, relaySide := tcpPair(t)
 	defer userSide.Close()
-	go s.handleUserConn("web", relaySide)
+	go s.handleUserConn("web", "", relaySide)
 
 	select {
 	case line := <-lines:
@@ -681,7 +681,7 @@ func TestStripedTransferRejectsWhenThePoolIsTooSmall(t *testing.T) {
 	userSide, relaySide := tcpPair(t)
 	done := make(chan struct{})
 	go func() {
-		s.handleUserConn("web", relaySide)
+		s.handleUserConn("web", "", relaySide)
 		close(done)
 	}()
 
@@ -717,7 +717,7 @@ func TestStripedTransferFailsWhenAChannelDies(t *testing.T) {
 	}()
 
 	userSide, relaySide := tcpPair(t)
-	go s.handleUserConn("web", relaySide)
+	go s.handleUserConn("web", "", relaySide)
 
 	// The transfer has to end, and it has to end with an error: the
 	// response was never delivered.
@@ -763,7 +763,7 @@ func TestStripedTransfersRunConcurrently(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			userSide, relaySide := tcpPair(t)
-			go s.handleUserConn("web", relaySide)
+			go s.handleUserConn("web", "", relaySide)
 
 			request := fmt.Sprintf("request-%d", i)
 			if _, err := userSide.Write([]byte(request)); err != nil {

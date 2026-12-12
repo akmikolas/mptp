@@ -72,11 +72,11 @@ func pickScore(ch *Channel) float64 {
 // served as soon as a channel shows up. The previous implementation polled
 // every 20ms, which added up to 20ms of latency to every connection that
 // had to wait for a channel.
-func (s *Server) pick(timeout time.Duration) (*Channel, error) {
+func (s *Server) pick(clientID string, timeout time.Duration) (*Channel, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		s.mu.Lock()
-		best := s.pickLocked()
+		best := s.pickLocked(clientID)
 		// The notify channel is captured while the lock is held, next to
 		// the scan itself. A change that happened before the lock is
 		// already visible in the scan, a change that happens after the
@@ -115,11 +115,11 @@ func (s *Server) pick(timeout time.Duration) (*Channel, error) {
 // The wait is event driven like the one of pick(): the channel set is
 // broadcast on every change, so a transfer that arrives while the pool is
 // too small is served as soon as the missing channels show up.
-func (s *Server) pickMany(width int, timeout time.Duration) ([]*Channel, error) {
+func (s *Server) pickMany(clientID string, width int, timeout time.Duration) ([]*Channel, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		s.mu.Lock()
-		chans := s.pickManyLocked(width)
+		chans := s.pickManyLocked(clientID, width)
 		// The notify channel is captured while the lock is held, next to
 		// the scan itself, exactly like pick() does it: a change that
 		// happened before the lock is already visible in the scan, a
@@ -156,11 +156,11 @@ func (s *Server) pickMany(width int, timeout time.Duration) ([]*Channel, error) 
 // When the pool holds too few channels, the reserved slots are given back
 // and the caller waits: a transfer cannot start on less than the width it
 // was planned with.
-func (s *Server) pickManyLocked(width int) []*Channel {
+func (s *Server) pickManyLocked(clientID string, width int) []*Channel {
 	chosen := make([]*Channel, 0, width)
 	taken := make(map[*Channel]bool, width)
 	for len(chosen) < width {
-		best := s.pickBestLocked(taken)
+		best := s.pickBestLocked(clientID, taken)
 		if best == nil {
 			break
 		}
@@ -182,8 +182,8 @@ func (s *Server) pickManyLocked(width int) []*Channel {
 // Reserving the slot under the same lock as the scan is what makes the
 // selection race free: bumping the counter after unlocking would let two
 // goroutines pick the same channel and both believe they got an idle one.
-func (s *Server) pickLocked() *Channel {
-	best := s.pickBestLocked(nil)
+func (s *Server) pickLocked(clientID string) *Channel {
+	best := s.pickBestLocked(clientID, nil)
 	if best != nil {
 		best.streams.Add(1)
 	}
@@ -197,10 +197,15 @@ func (s *Server) pickLocked() *Channel {
 // The score of a channel that was never measured is +Inf: without a rate
 // there is no way to tell whether it is the best channel or a slow one,
 // so such a channel is never used.
-func (s *Server) pickBestLocked(taken map[*Channel]bool) *Channel {
+func (s *Server) pickBestLocked(clientID string, taken map[*Channel]bool) *Channel {
 	var best *Channel
 	bestScore := math.Inf(1)
 	for _, ch := range s.chans {
+		// 只在这个客户端自己的通道里选：OPEN <proxy> 会发给通道对面的
+		// 那台 bridge，选错机器的话 proxy 名字在它上面不存在。
+		if ch.clientID != clientID {
+			continue
+		}
 		if ch.closed.Load() || ch.probing.Load() {
 			continue
 		}

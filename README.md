@@ -46,6 +46,11 @@
 - **复用**：通道通过后包在 smux 会话里（窗口 4MB / 帧 64KB），每条业务连接是一个 smux stream；
 - **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
   server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
+- **多客户端**：一个 relay 可以同时服务多台 bridge（家里不同的机器各跑一个 client）。
+  每台 bridge 用 `client_id` 表明身份，每条 listener 用 `client` 指定它归属哪台，
+  选路时只在那个 client 自己的通道里挑。没有这一层隔离，`OPEN <proxy>` 会被发到
+  别人的通道上，proxy 名字在那边不存在，连接直接失败。
+  只跑一个客户端时两边都可以留空（未命名池，等价于旧行为）。
 - **内置传输**：REALITY 内核（Xray core v1.260327.0）**直接编进 mptp 二进制**，
   两端不用再单独跑一个 Xray 进程，也不用再维护第二份 Xray 配置——整个部署形态
   变成 frp 那种「**一个二进制 + 一份配置**」。通道池里那几条 REALITY 加密 TCP

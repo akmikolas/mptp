@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"strings"
 	"bytes"
 	"testing"
 )
@@ -50,19 +51,41 @@ func TestHelloHMAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nonce: %v", err)
 	}
-	hello := BuildHello(token, nonce)
+	const clientID = "harbor"
+	hello := BuildHello(token, clientID, nonce)
 
-	gotNonce, ok := VerifyHello(token, hello)
+	gotID, gotNonce, ok := VerifyHello(token, hello)
 	if !ok {
 		t.Fatal("VerifyHello rejected valid hello")
+	}
+	if gotID != clientID {
+		t.Fatalf("clientID = %q, want %q", gotID, clientID)
 	}
 	if !bytes.Equal(gotNonce, nonce) {
 		t.Fatalf("nonce = %x, want %x", gotNonce, nonce)
 	}
-	if _, ok := VerifyHello("wrong-token", hello); ok {
+	if _, _, ok := VerifyHello("wrong-token", hello); ok {
 		t.Fatal("VerifyHello accepted a wrong token")
 	}
-	if _, ok := VerifyHello(token, hello[:len(hello)-1]); ok {
+	if _, _, ok := VerifyHello(token, hello[:len(hello)-1]); ok {
 		t.Fatal("VerifyHello accepted a truncated hello")
+	}
+
+	// 空 client id 是合法的（旧的单客户端配置）。
+	if id, _, ok := VerifyHello(token, BuildHello(token, "", nonce)); !ok || id != "" {
+		t.Fatalf("empty clientID round-trip = %q, %v", id, ok)
+	}
+
+	// 身份被篡改必须验不过：HMAC 覆盖了 idLen 和 clientID。
+	tampered := append([]byte(nil), hello...)
+	tampered[2] ^= 0xff
+	if _, _, ok := VerifyHello(token, tampered); ok {
+		t.Fatal("VerifyHello accepted a tampered client id")
+	}
+
+	// 超长 id 必须被拒绝，而不是越界。
+	long := BuildHello(token, strings.Repeat("x", MaxClientIDLen+1), nonce)
+	if _, _, ok := VerifyHello(token, long); ok {
+		t.Fatal("VerifyHello accepted an oversized client id")
 	}
 }

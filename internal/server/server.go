@@ -60,6 +60,13 @@ const (
 // Channel is one accepted bridge connection carrying an smux session.
 type Channel struct {
 	id    uint64
+
+	// clientID 是这条通道属于哪台 bridge。
+	//
+	// 一个 relay 可以同时服务多个 bridge，每条业务的流量必须落到
+	// "提供这个 proxy 的那台机器"的通道上，所以选路时先按它过滤。
+	clientID string
+
 	conn  net.Conn
 	sess  *smux.Session
 	rates atomic.Uint64 // math.Float64bits of the last measured Mbps
@@ -227,13 +234,14 @@ func (s *Server) Run(ctx context.Context) error {
 		s.trackListener(ln)
 		s.log.Info("proxy listener ready", "name", l.Name, "addr", ln.Addr().String())
 		name := l.Name
+		clientID := l.Client
 		go func() {
 			for {
 				conn, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				go s.handleUserConn(name, conn)
+				go s.handleUserConn(name, clientID, conn)
 			}
 		}()
 	}
@@ -286,7 +294,8 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	if _, ok := protocol.VerifyHello(s.cfg.Token, payload); !ok {
+	clientID, _, ok := protocol.VerifyHello(s.cfg.Token, payload)
+	if !ok {
 		_ = protocol.WriteFrame(conn, protocol.TypeAuthErr, []byte("bad token"))
 		conn.Close()
 		s.log.Warn("channel auth failed", "peer", remote)
@@ -323,7 +332,7 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess, counter: counter}
+	ch := &Channel{id: s.seq.Add(1), clientID: clientID, conn: conn, sess: sess, counter: counter}
 	ch.SetRateMbps(rateMbps)
 	// 被动速率用探测值打底：通道空闲时没有业务流量可以统计，此时
 	// RateMbps 应当回到探测的读数，而不是 0（0 会让 pickScore 判成 +Inf，
@@ -576,10 +585,10 @@ const maxChannelAttempts = 3
 // the network dropped the connection, the session hit its keepalive
 // timeout. The user connection should not fail because of that, so the dead
 // channel is dropped and another one is tried.
-func (s *Server) openStream(timeout time.Duration) (*Channel, *smux.Stream, error) {
+func (s *Server) openStream(clientID string, timeout time.Duration) (*Channel, *smux.Stream, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxChannelAttempts; attempt++ {
-		ch, err := s.pick(timeout)
+		ch, err := s.pick(clientID, timeout)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -782,16 +791,16 @@ func (s *Server) reprobe(ch *Channel) (float64, time.Duration, error) {
 
 // ---------------------------------------------------------------- listeners
 
-func (s *Server) handleUserConn(name string, conn net.Conn) {
+func (s *Server) handleUserConn(name, clientID string, conn net.Conn) {
 	s.userConns.Add(1)
 	if s.cfg.StripeWidth > 1 {
 		// Striped path: the connection is spread over several channels.
 		// The plain path below is untouched, a single channel transfer
 		// does not need any of the striping machinery.
-		s.handleStripedConn(name, conn)
+		s.handleStripedConn(name, clientID, conn)
 		return
 	}
-	ch, stream, err := s.openStream(s.cfg.QueueTimeout())
+	ch, stream, err := s.openStream(clientID, s.cfg.QueueTimeout())
 	if err != nil {
 		s.userRejected.Add(1)
 		s.log.Warn("reject user conn: no channel", "listener", name, "peer", conn.RemoteAddr().String())

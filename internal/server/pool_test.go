@@ -72,7 +72,7 @@ func TestOpenStreamSkipsADeadChannel(t *testing.T) {
 	// picked first. Opening a stream on it has to fail.
 	_ = dead.sess.Close()
 
-	ch, stream, err := s.openStream(time.Second)
+	ch, stream, err := s.openStream("", time.Second)
 	if err != nil {
 		t.Fatalf("openStream: %v", err)
 	}

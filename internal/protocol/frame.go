@@ -19,11 +19,25 @@ import (
 )
 
 const (
-	Magic   = "MPTP"
-	Version = 1
+	Magic = "MPTP"
+
+	// Version 2 起 HELLO 帧携带客户端身份（client id）。
+	//
+	// v1 的 HELLO 只有 nonce||hmac，relay 无法区分通道属于哪个 bridge，
+	// 因此一个 relay 只能服务一个客户端。多客户端必须按 client id 分池，
+	// 否则 OPEN <proxy> 可能被发到另一台机器的通道上。
+	//
+	// 版本号不同会在 ReadFrame 里直接报 ErrBadVersion，两端必须一起升级。
+	Version = 2
 
 	headerLen  = 10
 	MaxPayload = 1 << 20 // 1 MiB
+
+	// MaxClientIDLen 是客户端身份的最大长度。
+	//
+	// 它只是个标签，用来把通道分组到不同的池子里，不参与任何加密决策，
+	// 所以 64 字节足够宽松。
+	MaxClientIDLen = 64
 
 	// ProbeChunkSize is the fixed payload size of each PROBE_ACK frame. The
 	// probe is split into chunks so the relay can measure the tail rate and
@@ -155,26 +169,49 @@ func ReadFrame(r io.Reader) (typ byte, payload []byte, err error) {
 	return typ, payload, nil
 }
 
-// BuildHello returns the handshake payload for the given token and nonce.
-func BuildHello(token string, nonce []byte) []byte {
+// BuildHello returns the handshake payload for the given token, client id and
+// nonce.
+//
+//	payload = clientIDLen(2, LE) || clientID || nonce || hmac
+//
+// HMAC 覆盖 clientIDLen || clientID || nonce，所以客户端身份不能被中间人
+// 改写成另一个池子。
+func BuildHello(token, clientID string, nonce []byte) []byte {
 	mac := hmac.New(sha256.New, []byte(token))
+	idLen := []byte{byte(len(clientID) & 0xff), byte(len(clientID) >> 8)}
+	mac.Write(idLen)
+	mac.Write([]byte(clientID))
 	mac.Write(nonce)
-	out := make([]byte, 0, len(nonce)+mac.Size())
+
+	out := make([]byte, 0, len(idLen)+len(clientID)+len(nonce)+mac.Size())
+	out = append(out, idLen...)
+	out = append(out, clientID...)
 	out = append(out, nonce...)
 	out = append(out, mac.Sum(nil)...)
 	return out
 }
 
-// VerifyHello checks a hello payload and returns the nonce on success.
-func VerifyHello(token string, payload []byte) ([]byte, bool) {
-	if len(payload) <= sha256.Size {
-		return nil, false
+// VerifyHello checks a hello payload and returns the client id and nonce.
+func VerifyHello(token string, payload []byte) (clientID string, nonce []byte, ok bool) {
+	// 至少要放得下 idLen(2) + hmac(32)。
+	if len(payload) < 2+sha256.Size {
+		return "", nil, false
 	}
-	nonce := payload[:len(payload)-sha256.Size]
+	idLen := int(payload[0]) | int(payload[1])<<8
+	if idLen > MaxClientIDLen || 2+idLen+sha256.Size > len(payload) {
+		return "", nil, false
+	}
+	clientID = string(payload[2 : 2+idLen])
+	nonce = payload[2+idLen : len(payload)-sha256.Size]
 	sum := payload[len(payload)-sha256.Size:]
+
 	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write(payload[0 : 2+idLen])
 	mac.Write(nonce)
-	return nonce, hmac.Equal(sum, mac.Sum(nil))
+	if !hmac.Equal(sum, mac.Sum(nil)) {
+		return "", nil, false
+	}
+	return clientID, nonce, true
 }
 
 // NewNonce returns a random 16-byte nonce.

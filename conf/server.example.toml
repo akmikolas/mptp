@@ -114,10 +114,20 @@ metrics_listen = "127.0.0.1:9911"
 # fingerprint = "chrome"
 
 # nginx upstreams point at these listeners.
+#
+# 每条 listener 用 client 指定它归属哪台 bridge。一个 relay 可以同时服务
+# 多个 bridge（家里不同的机器各跑一个 client），每条业务的流量必须落到
+# 「提供这个 proxy 的那台机器」的通道上 —— 否则 OPEN <proxy> 会被发到
+# 别人的通道，proxy 名字在那边不存在，连接直接失败。
+#
+# client 必须和对应 client.toml 里的 client_id 完全一致。
+# 只跑一个客户端时可以留空（等价于未命名池），但多客户端场景必须写。
 [[listeners]]
 name = "pve"
 listen = "127.0.0.1:19200"
+client = "pve1"          # → 由 client_id = "pve1" 的那台 bridge 提供
 
 [[listeners]]
 name = "ragflow"
 listen = "127.0.0.1:19202"
+client = "ragflow"       # → 由 client_id = "ragflow" 的那台 bridge 提供

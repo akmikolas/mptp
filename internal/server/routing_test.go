@@ -128,7 +128,7 @@ func TestPickPrefersFasterChannel(t *testing.T) {
 	s.addChannel(slow)
 	s.addChannel(fast)
 
-	ch, err := s.pick(time.Second)
+	ch, err := s.pick("", time.Second)
 	if err != nil {
 		t.Fatalf("pick: %v", err)
 	}
@@ -143,13 +143,13 @@ func TestPickSkipsChannelWithoutRate(t *testing.T) {
 	s := newTestServer()
 	s.addChannel(testChannel(1, 0, 20*time.Millisecond, 0))
 
-	if _, err := s.pick(50 * time.Millisecond); err != ErrNoChannel {
+	if _, err := s.pick("", 50 * time.Millisecond); err != ErrNoChannel {
 		t.Fatalf("pick error = %v, want %v", err, ErrNoChannel)
 	}
 
 	usable := testChannel(2, 40, 20*time.Millisecond, 0)
 	s.addChannel(usable)
-	ch, err := s.pick(time.Second)
+	ch, err := s.pick("", time.Second)
 	if err != nil {
 		t.Fatalf("pick: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestPickTieBreakByChannelID(t *testing.T) {
 		s.addChannel(second)
 		s.addChannel(first)
 
-		ch, err := s.pick(time.Second)
+		ch, err := s.pick("", time.Second)
 		if err != nil {
 			t.Fatalf("pick: %v", err)
 		}
@@ -195,7 +195,7 @@ func TestPickWakesUpWhenChannelAppears(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		ch, err := s.pick(5 * time.Second)
+		ch, err := s.pick("", 5 * time.Second)
 		done <- result{ch: ch, err: err, at: time.Now()}
 	}()
 
@@ -221,7 +221,7 @@ func TestPickIncrementsStreams(t *testing.T) {
 	ch := testChannel(1, 50, 20*time.Millisecond, 0)
 	s.addChannel(ch)
 
-	picked, err := s.pick(time.Second)
+	picked, err := s.pick("", time.Second)
 	if err != nil {
 		t.Fatalf("pick: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestPickIncrementsStreams(t *testing.T) {
 	}
 
 	// A second pick has to see the first one.
-	if _, err := s.pick(time.Second); err != nil {
+	if _, err := s.pick("", time.Second); err != nil {
 		t.Fatalf("pick: %v", err)
 	}
 	if got := ch.streams.Load(); got != 2 {
@@ -260,7 +260,7 @@ func TestPickConcurrentStreamsAccounting(t *testing.T) {
 	for i := 0; i < picks; i++ {
 		go func() {
 			defer wg.Done()
-			if _, err := s.pick(5 * time.Second); err != nil {
+			if _, err := s.pick("", 5 * time.Second); err != nil {
 				t.Errorf("pick: %v", err)
 			}
 		}()
@@ -280,7 +280,7 @@ func TestPickConcurrentStreamsAccounting(t *testing.T) {
 func TestPickTimesOutWithoutChannel(t *testing.T) {
 	s := newTestServer()
 	start := time.Now()
-	if _, err := s.pick(100 * time.Millisecond); err != ErrNoChannel {
+	if _, err := s.pick("", 100 * time.Millisecond); err != ErrNoChannel {
 		t.Fatalf("pick error = %v, want %v", err, ErrNoChannel)
 	}
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
@@ -295,7 +295,7 @@ func TestPickSkipsClosedChannel(t *testing.T) {
 	closed.closed.Store(true)
 	s.addChannel(closed)
 
-	if _, err := s.pick(50 * time.Millisecond); err != ErrNoChannel {
+	if _, err := s.pick("", 50 * time.Millisecond); err != ErrNoChannel {
 		t.Fatalf("pick error = %v, want %v", err, ErrNoChannel)
 	}
 }

@@ -19,6 +19,14 @@ const MaxStripeWidth = 16
 type Listener struct {
 	Name   string `toml:"name"`
 	Listen string `toml:"listen"`
+
+	// Client 是这条 listener 归属的客户端身份。
+	//
+	// 一个 relay 可以同时服务多个 bridge（家里不同的机器各跑一个 client），
+	// 每条业务的流量必须落到"提供这个 proxy 的那台机器"的通道上，否则
+	// OPEN <proxy> 会被发到别人的通道，连接直接失败。空串表示使用未命名
+	// 的那个池子，兼容只跑一个客户端的旧配置。
+	Client string `toml:"client"`
 }
 
 // Proxy is a client-side declaration of a local service.
@@ -132,6 +140,12 @@ type Server struct {
 
 // Client is the home-side configuration.
 type Client struct {
+	// ClientID 是这台机器的身份，relay 按它把通道分到不同的池子里。
+	//
+	// 同一个 relay 上必须唯一。留空等价于"未命名"，此时该客户端只能被
+	// 没有声明 client 的 listener 使用（旧的单客户端配置）。
+	ClientID string `toml:"client_id"`
+
 	ServerAddr         string  `toml:"server_addr"`
 	Token              string  `toml:"token"`
 	Socks5             string  `toml:"socks5"`
@@ -240,6 +254,10 @@ func (c *Server) validate() error {
 		if seen[l.Name] {
 			return fmt.Errorf("server.listeners: duplicate name %q", l.Name)
 		}
+		if len(l.Client) > protocol.MaxClientIDLen {
+			return fmt.Errorf("server.listeners[%d]: client must be at most %d bytes (got %d)",
+				i, protocol.MaxClientIDLen, len(l.Client))
+		}
 		seen[l.Name] = true
 	}
 	// An absent transport section is fine: the relay then serves plain
@@ -301,6 +319,10 @@ func (c *Client) validate() error {
 	}
 	if c.Token == "" {
 		return fmt.Errorf("client.token must not be empty")
+	}
+	if len(c.ClientID) > protocol.MaxClientIDLen {
+		return fmt.Errorf("client.client_id must be at most %d bytes (got %d)",
+			protocol.MaxClientIDLen, len(c.ClientID))
 	}
 	if len(c.Proxies) == 0 {
 		return fmt.Errorf("client: at least one [[proxies]] entry is required")

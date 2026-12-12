@@ -160,7 +160,7 @@ func TestSlowFirstChunkDropsChannel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.WriteFrame(conn, protocol.TypeHello, protocol.BuildHello(token, nonce)); err != nil {
+	if err := protocol.WriteFrame(conn, protocol.TypeHello, protocol.BuildHello(token, "", nonce)); err != nil {
 		t.Fatal(err)
 	}
 	typ, _, err := protocol.ReadFrame(conn)

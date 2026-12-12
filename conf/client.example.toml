@@ -90,6 +90,13 @@ dial_timeout_seconds = 10
 # fingerprint = "chrome"
 # target = "127.0.0.1:19201"
 
+# 这台 bridge 的身份。relay 按它把通道分组到不同的池子里，
+# 每条 listener 只会从「它声明的那个 client」的通道里选路。
+#
+# 同一个 relay 上必须唯一。留空等价于「未命名」，此时只能被没有声明
+# client 的 listener 使用（旧的单客户端配置）。
+client_id = "pve1"
+
 # Declare every local service exactly as the server names its listener.
 [[proxies]]
 name = "pve"

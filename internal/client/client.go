@@ -116,7 +116,8 @@ func (c *Client) runChannel(ctx context.Context, id int) error {
 	if err != nil {
 		return err
 	}
-	if err := protocol.WriteFrame(conn, protocol.TypeHello, protocol.BuildHello(c.cfg.Token, nonce)); err != nil {
+	if err := protocol.WriteFrame(conn, protocol.TypeHello,
+		protocol.BuildHello(c.cfg.Token, c.cfg.ClientID, nonce)); err != nil {
 		return err
 	}
 	// The relay answers the hello right away, but the ping and the probe

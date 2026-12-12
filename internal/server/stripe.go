@@ -372,7 +372,7 @@ type stripedTransfer struct {
 // It is the striped counterpart of handleUserConn: the plain path carries
 // the whole connection on one channel, this one spreads it over
 // s.cfg.StripeWidth channels.
-func (s *Server) handleStripedConn(name string, conn net.Conn) {
+func (s *Server) handleStripedConn(name, clientID string, conn net.Conn) {
 	width := s.cfg.StripeWidth
 
 	// A channel can die between the pick and the opening of the streams.
@@ -380,7 +380,7 @@ func (s *Server) handleStripedConn(name string, conn net.Conn) {
 	// That is only possible here because the request bytes are sent
 	// after the streams are open, so nothing has to be replayed.
 	for attempt := 0; attempt < maxChannelAttempts; attempt++ {
-		chans, err := s.pickMany(width, s.cfg.QueueTimeout())
+		chans, err := s.pickMany(clientID, width, s.cfg.QueueTimeout())
 		if err != nil {
 			s.userRejected.Add(1)
 			s.log.Warn("reject user conn: not enough channels",
