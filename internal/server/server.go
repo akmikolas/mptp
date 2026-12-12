@@ -325,6 +325,11 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	}
 	ch := &Channel{id: s.seq.Add(1), conn: conn, sess: sess, counter: counter}
 	ch.SetRateMbps(rateMbps)
+	// 被动速率用探测值打底：通道空闲时没有业务流量可以统计，此时
+	// RateMbps 应当回到探测的读数，而不是 0（0 会让 pickScore 判成 +Inf，
+	// 空闲通道永远选不上）。
+	ch.passiveMbps.Store(math.Float64bits(rateMbps))
+	ch.passiveAt.Store(time.Now().UnixNano())
 	if rtt <= 0 {
 		// The bridge did not answer the ping, so the round-trip time is
 		// unknown. The channel is still good, it is just scored with the
@@ -618,6 +623,14 @@ func (s *Server) reprobeLoop(ctx context.Context) {
 // 10 秒足够让一次大传输体现出稳态速率，又不会让选路用上过期的数字。
 const passiveSampleInterval = 10 * time.Second
 
+// passiveMinBytes 是判定"这个周期真的有业务流量"的最小字节数。
+//
+// smux 每 5 秒发一个 keepalive NOP，那是几十字节的量级。如果把它算进速率，
+// 空闲通道会得到一个 ~25 bps 的"速率"，pickScore 的带宽项随即变成天文数字，
+// 选路退化成随机挑。只有真正跑过业务流量（>= 64 KiB / 10s = 52 kbps）
+// 的通道才更新被动速率；达不到的保留上一次的读数，让它自然过期。
+const passiveMinBytes = 64 * 1024
+
 // passiveLoop 周期性把每条通道的字节增量换算成速率。
 //
 // 这是合成探测的替代品，也是选路真正可用的前提：探测包只有 1 MiB，
@@ -661,8 +674,9 @@ func (s *Server) passiveLoop(ctx context.Context) {
 				continue
 			}
 			delta := (rx - p[0]) + (tx - p[1])
-			if delta == 0 {
-				// 这个周期没有流量：保留上一次的读数，让它自然过期。
+			if delta < passiveMinBytes {
+				// keepalive 级别的小流量不算业务流量：保留上一次的读数，
+				// 让它自然过期（过期后 RateMbps 退回合成探测的数字）。
 				continue
 			}
 			mbps := float64(delta) * 8 / passiveSampleInterval.Seconds() / 1e6
