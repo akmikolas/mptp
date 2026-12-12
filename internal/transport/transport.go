@@ -535,9 +535,10 @@ func clientStreamSettings(cfg *Config) map[string]any {
 			tlsSettings["fingerprint"] = cfg.Fingerprint
 		}
 		return map[string]any{
-			"network":     "ws",
-			"security":    "tls",
-			"tlsSettings": tlsSettings,
+			"network":      "ws",
+			"security":     "tls",
+			"tlsSettings":  tlsSettings,
+			"socketConfig": noDelaySocket(),
 			"wsSettings": map[string]any{
 				"path": cfg.Path,
 				// The Host header has to name the domain the web
@@ -570,9 +571,10 @@ func clientStreamSettings(cfg *Config) map[string]any {
 			tlsSettings["fingerprint"] = cfg.Fingerprint
 		}
 		settings := map[string]any{
-			"network":     "xhttp",
-			"security":    "tls",
-			"tlsSettings": tlsSettings,
+			"network":      "xhttp",
+			"security":     "tls",
+			"tlsSettings":  tlsSettings,
+			"socketConfig": noDelaySocket(),
 			"xhttpSettings": map[string]any{
 				"path": cfg.Path,
 				// The Host header has to name the domain the web
@@ -605,6 +607,7 @@ func clientStreamSettings(cfg *Config) map[string]any {
 				"fingerprint":          cfg.Fingerprint,
 				"alpn":                 []string{"h2", "http/1.1"},
 			},
+			"socketConfig": noDelaySocket(),
 		}
 	}
 	return map[string]any{
@@ -617,6 +620,29 @@ func clientStreamSettings(cfg *Config) map[string]any {
 			"shortId":     cfg.ShortID,
 			"spiderX":     "/",
 		},
+		"socketConfig": noDelaySocket(),
+	}
+}
+
+// noDelaySocket returns the socket settings that turn Nagle's algorithm off.
+//
+// Nagle holds a small write back until the previous one is acknowledged. On
+// a link with a round-trip time worth measuring, that turns every small
+// message into a round trip of its own. The traffic mptp carries is small
+// and frequent, so this is exactly the case where the delay hurts.
+//
+// Xray has no switch for it, but it does let the socket options be set by
+// hand: level 6 is the TCP level, option 1 is TCP_NODELAY.
+func noDelaySocket() map[string]any {
+	return map[string]any{
+		"customSockopt": []any{map[string]any{
+			"system":  "linux",
+			"network": "tcp",
+			"level":   "6",
+			"opt":     "1",
+			"value":   "1",
+			"type":    "int",
+		}},
 	}
 }
 

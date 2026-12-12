@@ -154,6 +154,11 @@ func (s *Server) Run(ctx context.Context) error {
 			if err != nil {
 				return
 			}
+			// Nagle's algorithm would hold back every small write until
+			// the previous one is acknowledged, which costs a full
+			// round trip on a link that is far away. The frames are
+			// small and frequent, so they must go out as they are.
+			protocol.SetNoDelay(conn)
 			go s.handleChannel(ctx, conn)
 		}
 	}()
@@ -311,15 +316,18 @@ func (s *Server) probe(conn net.Conn) (float64, time.Duration, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return 0, 0, err
 	}
+	// The ping and the probe go out together, in one write. Writing them
+	// one after another lets Nagle's algorithm hold the second one back
+	// until the first is acknowledged, and that is a whole round trip on
+	// a link that is far away: the bridge would not even see the ping
+	// until the round trip is over, and the measured round trip would
+	// come out twice as high as the link really is.
 	pingAt := time.Now()
-	if err := protocol.WriteFrame(conn, protocol.TypePing, nonce); err != nil {
-		return 0, 0, err
-	}
-
-	// The chunk timing starts when the PROBE is written, exactly as it did
-	// before the ping was added, so quick_reject_ms keeps its meaning.
-	start := time.Now()
-	if err := protocol.WriteFrame(conn, protocol.TypeProbe, hdr); err != nil {
+	start := pingAt
+	if err := protocol.WriteFrames(conn,
+		protocol.Frame{Type: protocol.TypePing, Payload: nonce},
+		protocol.Frame{Type: protocol.TypeProbe, Payload: hdr},
+	); err != nil {
 		return 0, 0, err
 	}
 

@@ -73,23 +73,59 @@ var (
 )
 
 // WriteFrame writes one frame to w.
+//
+// The header and the payload go out in a single write. Writing them
+// separately looks harmless, but it is not: the second write is a small
+// packet of its own, and Nagle's algorithm holds it back until the first
+// one is acknowledged. On a link with 40 milliseconds of round-trip time
+// that adds a full round trip to every frame, and a round-trip measurement
+// made with the protocol then reads twice as high as the link really is.
+//
+// The frame is small enough that the copy costs nothing next to the
+// round trip it saves.
 func WriteFrame(w io.Writer, typ byte, payload []byte) error {
 	if len(payload) > MaxPayload {
 		return ErrTooLarge
 	}
-	hdr := make([]byte, headerLen)
-	copy(hdr[0:4], Magic)
-	hdr[4] = Version
-	hdr[5] = typ
-	binary.LittleEndian.PutUint32(hdr[6:10], uint32(len(payload)))
-	if _, err := w.Write(hdr); err != nil {
-		return err
-	}
-	if len(payload) == 0 {
-		return nil
-	}
-	_, err := w.Write(payload)
+	frame := make([]byte, headerLen+len(payload))
+	copy(frame[0:4], Magic)
+	frame[4] = Version
+	frame[5] = typ
+	binary.LittleEndian.PutUint32(frame[6:10], uint32(len(payload)))
+	copy(frame[headerLen:], payload)
+	_, err := w.Write(frame)
 	return err
+}
+
+// WriteFrames writes several frames in a single call.
+//
+// The frames go out together, so a reader sees them all at once. Writing
+// them one after another would let Nagle's algorithm hold the second one
+// back until the first is acknowledged, which costs a round trip on a link
+// that is far away.
+func WriteFrames(w io.Writer, frames ...Frame) error {
+	total := 0
+	for _, f := range frames {
+		total += headerLen + len(f.Payload)
+	}
+	buf := make([]byte, 0, total)
+	for _, f := range frames {
+		hdr := make([]byte, headerLen)
+		copy(hdr[0:4], Magic)
+		hdr[4] = Version
+		hdr[5] = f.Type
+		binary.LittleEndian.PutUint32(hdr[6:10], uint32(len(f.Payload)))
+		buf = append(buf, hdr...)
+		buf = append(buf, f.Payload...)
+	}
+	_, err := w.Write(buf)
+	return err
+}
+
+// Frame is one frame on the wire: a type and a payload.
+type Frame struct {
+	Type    byte
+	Payload []byte
 }
 
 // ReadFrame reads one frame from r.

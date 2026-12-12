@@ -328,10 +328,22 @@ func (c *Client) dialServer() (net.Conn, error) {
 	if c.cfg.TunnelTarget != "" {
 		target = c.cfg.TunnelTarget
 	}
+	var conn net.Conn
+	var err error
 	if c.cfg.Socks5 == "" {
-		return net.DialTimeout("tcp", target, c.cfg.DialTimeout())
+		conn, err = net.DialTimeout("tcp", target, c.cfg.DialTimeout())
+	} else {
+		conn, err = dialSocks5(c.cfg.Socks5, target, c.cfg.DialTimeout())
 	}
-	return dialSocks5(c.cfg.Socks5, target, c.cfg.DialTimeout())
+	if err != nil {
+		return nil, err
+	}
+	// Nagle's algorithm would hold back every small write until the
+	// previous one is acknowledged, which costs a full round trip on a
+	// link that is far away. The frames are small and frequent, so they
+	// must go out as they are.
+	protocol.SetNoDelay(conn)
+	return conn, nil
 }
 
 // dialSocks5 performs a minimal SOCKS5 CONNECT (no auth).
