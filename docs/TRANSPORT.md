@@ -197,7 +197,7 @@ fingerprint = "chrome"
 
 ```toml
 # 中继的公开地址 = 中继 [transport].listen 的地址，不是通道监听端口
-server_addr = "203.0.113.10:443"
+server_addr = "relay.example.com:443"
 
 # 必须和 server.toml 一致
 token = "换成你自己的长随机串"
@@ -254,9 +254,9 @@ level=INFO msg="channel listener ready" component=server addr=127.0.0.1:19201 po
 ```
 
 ```
-level=INFO msg="transport ready"   component=client relay=203.0.113.10:443 type=reality
-level=INFO msg="bridge starting"   component=client server=203.0.113.10:443 socks5=127.0.0.1:46685 pool_size=8
-level=INFO msg="channel established" component=client worker=1 peer=203.0.113.10:443
+level=INFO msg="transport ready"   component=client relay=relay.example.com:443 type=reality
+level=INFO msg="bridge starting"   component=client server=relay.example.com:443 socks5=127.0.0.1:46685 pool_size=8
+level=INFO msg="channel established" component=client worker=1 peer=relay.example.com:443
 ```
 
 验证：

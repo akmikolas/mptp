@@ -3,7 +3,7 @@
 # The bridge opens pool_size channel connections to the relay. Each channel is
 # dialed through the local Xray REALITY SOCKS5 entry, so the wire traffic looks
 # like ordinary HTTPS to a CDN.
-server_addr = "203.0.113.10:19201"
+server_addr = "relay.example.com:19201"
 token = "change-me-to-a-long-random-string"
 
 # Local Xray REALITY SOCKS5 listener (recommended). Leave empty to connect
@@ -29,7 +29,7 @@ dial_timeout_seconds = 10
 #
 # 启用时注意三点：
 #   1. 上面的 server_addr 要改成中继的**公开地址**（也就是中继
-#      的那个地址，比如 "203.0.113.10:443"）。内置传输用它去连中继，
+#      的那个地址，比如 "relay.example.com:443"）。内置传输用它去连中继，
 #      不是通道监听端口。
 #   2. 上面那行 socks5 **不用写**：内置传输自带一个进程内 SOCKS5（只监听
 #      127.0.0.1 的临时端口），mptp 会自动改用它。外置 Xray 才需要写 socks5。
@@ -100,8 +100,8 @@ client_id = "pve1"
 # Declare every local service exactly as the server names its listener.
 [[proxies]]
 name = "pve"
-local = "192.168.1.134:8006"
+local = "127.0.0.1:8006"
 
 [[proxies]]
 name = "ragflow"
-local = "192.168.1.141:80"
+local = "127.0.0.1:80"
