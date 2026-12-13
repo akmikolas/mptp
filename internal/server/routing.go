@@ -201,8 +201,9 @@ func (s *Server) pickBestLocked(clientID string, taken map[*Channel]bool) *Chann
 	var best *Channel
 	bestScore := math.Inf(1)
 	for _, ch := range s.chans {
-		// 只在这个客户端自己的通道里选：OPEN <proxy> 会发给通道对面的
-		// 那台 bridge，选错机器的话 proxy 名字在它上面不存在。
+		// Only pick among this client's own channels: OPEN <proxy> is sent
+		// to the bridge on the other side of the channel, and on the wrong
+		// machine the proxy name does not exist.
 		if ch.clientID != clientID {
 			continue
 		}

@@ -71,19 +71,19 @@ func TestHelloHMAC(t *testing.T) {
 		t.Fatal("VerifyHello accepted a truncated hello")
 	}
 
-	// 空 client id 是合法的（旧的单客户端配置）。
+	// An empty client id is legal (the old single-client configuration).
 	if id, _, ok := VerifyHello(token, BuildHello(token, "", nonce)); !ok || id != "" {
 		t.Fatalf("empty clientID round-trip = %q, %v", id, ok)
 	}
 
-	// 身份被篡改必须验不过：HMAC 覆盖了 idLen 和 clientID。
+	// A tampered identity must not verify: the HMAC covers idLen and clientID.
 	tampered := append([]byte(nil), hello...)
 	tampered[2] ^= 0xff
 	if _, _, ok := VerifyHello(token, tampered); ok {
 		t.Fatal("VerifyHello accepted a tampered client id")
 	}
 
-	// 超长 id 必须被拒绝，而不是越界。
+	// An oversized id must be rejected rather than running past the buffer.
 	long := BuildHello(token, strings.Repeat("x", MaxClientIDLen+1), nonce)
 	if _, _, ok := VerifyHello(token, long); ok {
 		t.Fatal("VerifyHello accepted an oversized client id")

@@ -1,78 +1,113 @@
 # mptp
 
-多路隧道代理：在家庭网络和公网中继之间维持**多条加密隧道**，用**实测吞吐**筛选出快路径，
-只把业务流量转发到快通道上。
+Multi-path tunnel proxy: maintain **several independent encrypted tunnels** between a
+private network and a public relay, measure the throughput of each one, and route
+business traffic over the tunnels that are actually fast.
 
-> 解决的实际问题：家宽出口对"可识别的加密长连接"会随机限速——同一时刻建的多条
-> 长连接里，一部分被压到很低的速度，另一部分能跑满。frp 只维持一条长连接，
-> 一旦抽中慢流就永久卡住；mptp 通过"多通道 + 探测选路"把可用带宽恢复到接近线路上限。
+## Why this exists
 
-## 架构
+On some networks the throughput of a long-lived encrypted connection is highly
+variable, and the variation is **per connection**: open two connections at the same
+moment and one may be an order of magnitude slower than the other, for reasons that
+never change for the lifetime of that connection.
+
+Tools that keep a single long-lived connection — most reverse-tunnel and port-mapping
+tools do — inherit that variance permanently. Once such a connection lands on a slow
+draw, it stays slow until it is torn down.
+
+mptp takes a different approach: it keeps a **pool** of independent connections, probes
+each one, and routes each business connection over the pool member expected to finish
+it soonest. Adding striping on top lets a *single* business connection use several pool
+members at once, so one slow draw no longer caps the whole transfer.
+
+The practical effect is that bursty, per-connection bandwidth noise is smoothed out and
+the usable throughput gets closer to what the link can actually carry. mptp does not
+create bandwidth and does not defeat any specific policy — it routes around variance.
+
+## Architecture
 
 ```
-用户/nginx ──► mptp server (HK)                        mptp client (home)
+user/nginx ──► mptp server (relay)                     mptp client (bridge)
                 │  listener: 127.0.0.1:19200               │
-                │      │ 选一条"快"通道                    │
+                │      │ pick a "fast" channel              │
                 │      ▼                                    │
-                │  channel pool: [REALITY 加密 TCP] x N ◄──┼── 内置 REALITY 传输
-                │      │ smux 多路复用                      │   （进程内 SOCKS5）
+                │  channel pool: [encrypted TCP] x N ◄──────┼── embedded transport
+                │      │ smux multiplexing                  │   (in-process SOCKS5)
                 │      ▼                                    │
-                └──► OPEN <proxy-name> ───────────────────► 连接本地服务
-                                                             内网服务:port
+                └──► OPEN <proxy-name> ───────────────────► dial local service
+                                                             internal host:port
 ```
 
-- **通道**：每条通道是一条经过 Xray REALITY 的独立 TCP 连接，带有独立"抽签"；
-- **探测**：通道建立时，server 让 client 分块回环 `probe_bytes` 字节，
-  **只统计后半段速率**（避开 TCP 慢启动）；首块超过 `quick_reject_ms` 直接判慢；
-  低于 `probe_threshold_mbps` 的通道**立即丢弃**，client 自动重建（重新抽签）。
-  探测串行执行，避免多通道互抢上行；client 启动时按 `stagger_ms` 错峰建连；
-- **周期复检**：每 `reprobe_interval_seconds` 对空闲通道重新探测，退化到阈值以下的
-  通道会被移出池并断开（client 自动重连重抽签）；
-- **选路**：每个通道同时记录**实测速率**和**实测往返时延（RTT）**，server 选路时按
-  「预计这条流多久能跑完」打分，而不是单纯挑连接数最少的通道：
-  `score = RTT + (该通道在跑流数 + 1) × 4MiB × 8 / 速率`。
-  同一条线路上不同通道的速率能差一个数量级，而 RTT 只差几十毫秒，
-  所以带宽项必须主导——否则一个大文件会被甩到慢隧道上，而快隧道空转。
-  RTT 作为基础项，让空闲的快隧道排在空闲的慢隧道前面；流数项让已经
-  跑满的通道给空闲通道让位，并发连接因此摊到整个通道池上。
-  等待通道时是**事件唤醒**（通道集合一变就通知），不是每 20ms 轮询。
-- **条带化**：一条业务连接可以拆成块，摊到多条通道上传输（`stripe_width`）。
-  单条流的速度上限本来是它所在通道的速率，而线路的上行能跑更高——
-  差的那部分只有并发才能吃到。条带化让**单条**流也能用上多条的速率：
-  bridge 把本地服务的响应切成块、按 `seq` 轮转分摊到各条通道，relay 再按 `seq`
-  还原成一条有序的字节流。
-  代价是：这条流的速度由**最慢**的那条通道决定，而且中途掉一条通道整条连接就
-  失败（字节流会断在半路，没法降级成"少几条通道继续跑"）。默认关闭。
-- **复用**：通道通过后包在 smux 会话里（窗口 4MB / 帧 64KB），每条业务连接是一个 smux stream；
-- **声明式**：client 声明 `[[proxies]]`，server 声明 `[[listeners]]`，
-  server 只发送 proxy 名字，**不能指挥 client 连接任意地址**。
-- **多客户端**：一个 relay 可以同时服务多台 bridge（家里不同的机器各跑一个 client）。
-  每台 bridge 用 `client_id` 表明身份，每条 listener 用 `client` 指定它归属哪台，
-  选路时只在那个 client 自己的通道里挑。没有这一层隔离，`OPEN <proxy>` 会被发到
-  别人的通道上，proxy 名字在那边不存在，连接直接失败。
-  只跑一个客户端时两边都可以留空（未命名池，等价于旧行为）。
-- **内置传输**：REALITY 内核（Xray core v1.260327.0）**直接编进 mptp 二进制**，
-  两端不用再单独跑一个 Xray 进程，也不用再维护第二份 Xray 配置——整个部署形态
-  变成 frp 那种「**一个二进制 + 一份配置**」。通道池里那几条 REALITY 加密 TCP
-  就是内置传输提供的；不启用 `[transport]` 时则退回外置 Xray 的老路径（仍兼容）。
+- **Channel** — one independent TCP connection carried over the embedded transport.
+  Each channel is a separate draw, so each has its own throughput.
+- **Probe** — when a channel is established, the relay asks the client to echo back
+  `probe_bytes` in fixed-size chunks and measures the **second half** of the transfer
+  (so TCP slow start does not pollute the sample). A first chunk slower than
+  `quick_reject_ms` rejects the channel immediately; anything below
+  `probe_threshold_mbps` is dropped and the client reconnects for a new draw.
+  Probes run one at a time so they do not compete for the uplink, and clients stagger
+  their connections by `stagger_ms`.
+- **Periodic re-probe** — every `reprobe_interval_seconds` an idle channel is measured
+  again; a channel that has degraded below the threshold is removed from the pool and
+  closed, and the client reconnects.
+- **Channel selection** — every channel tracks both its **measured rate** and its
+  **measured round-trip time**. The relay scores candidates by "how long will one more
+  stream take on this channel" rather than by connection count alone:
 
-## 构建
+  ```
+  score = rtt + (streams_on_channel + 1) * 4MiB * 8 / rateMbps
+  ```
+
+  On the same link, channel rates can differ by an order of magnitude while RTTs differ
+  by tens of milliseconds, so the bandwidth term has to dominate — otherwise a large
+  download gets parked on a slow channel while a fast one idles. RTT is the base term so
+  an idle fast channel outranks an idle slow one; the stream count makes a busy channel
+  yield to an idle one, spreading concurrent connections across the pool. Waiting for a
+  channel is event-driven (a broadcast whenever the channel set changes), not a 20 ms poll.
+- **Striping** — one business connection can be split into blocks and spread over
+  `stripe_width` channels. A single stream is otherwise capped at the rate of the one
+  channel it rides, and the extra aggregate capacity is only reachable through
+  concurrency; striping lets a *single* stream use several channels. The bridge cuts the
+  local service's response into blocks and round-robins them by `seq`; the relay restores
+  order by `seq`.
+
+  The cost: the stream runs at the speed of its **slowest** channel, and losing one
+  channel mid-transfer fails the whole connection (the byte stream breaks and cannot
+  degrade to "continue on the remaining channels"). Off by default.
+- **Multiplexing** — after the probe passes, the connection is wrapped in an smux
+  session (4 MB window, 64 KB frames); every business connection is one smux stream.
+- **Declarative** — the client declares `[[proxies]]`, the relay declares `[[listeners]]`.
+  The relay only ever sends a proxy *name*; it **cannot ask the client to dial an
+  arbitrary address**.
+- **Multi-client** — one relay can serve several bridges (one client per machine). Each
+  bridge identifies itself with `client_id`, and each listener names the `client` it
+  belongs to; selection only considers that client's own channels. Without this
+  isolation, `OPEN <proxy>` could land on someone else's channel where the proxy name
+  does not exist, and the connection would fail. With a single client both fields may be
+  left empty (an unnamed pool, equivalent to the old behaviour).
+- **Embedded transport** — the REALITY core (Xray core v1.260327.0) is **compiled into
+  the mptp binary**. Neither side needs a separate Xray process or a second Xray config,
+  so the deployment shape becomes "**one binary + one config**", like frp. The encrypted
+  TCP connections in the pool are provided by the embedded transport; leaving
+  `[transport]` out falls back to the old external-Xray path, which still works.
+
+## Build
 
 ```bash
-make build          # 产出 bin/mptp（静态编译）
+make build          # produces bin/mptp (static)
 make vet test
 ```
 
-版本号在链接期注入（`-X`），源码里的 `internal/version/version.go` 只是兜底默认值，
-所以**必须**是 `var` 而不是 `const`。
+The version string is injected at link time (`-X`). `internal/version/version.go` holds
+only a fallback default, which is why it must be a `var` and not a `const`.
 
-## 快速开始
+## Quick start
 
-### 方式 A：内置传输（推荐，一个二进制 + 一份配置）
+### Option A: embedded transport (recommended — one binary, one config)
 
-REALITY 内核已经编进 mptp，两端都不用再单独跑 Xray。
+The REALITY core is already compiled in; neither side runs Xray separately.
 
-1. 在**中继**上生成 REALITY 密钥对和短 ID：
+1. Generate a REALITY key pair and short id on the **relay**:
 
    ```bash
    mptp keygen
@@ -84,331 +119,353 @@ REALITY 内核已经编进 mptp，两端都不用再单独跑 Xray。
    short_id = "..."
    ```
 
-2. 写两份配置。模板见 `conf/server.example.toml`、`conf/client.example.toml`，
-   把示例里 `[transport]` 段每一行的 `# ` 去掉就是启用内置传输：
+2. Write two configs. Templates live in `conf/server.example.toml` and
+   `conf/client.example.toml`; uncommenting the `[transport]` block in each enables the
+   embedded transport.
 
-   **server.toml**（中继）：
+   **server.toml** (relay):
 
    ```toml
-   channel_listen = "127.0.0.1:19201"   # 内置传输在本机连它，不要暴露公网
-   token = "<两端一致的长随机串>"
+   channel_listen = "127.0.0.1:19201"   # the embedded transport dials this locally; never expose it
+   token = "<long random string, identical on both sides>"
 
    [transport]
    type = "reality"
-   listen = "0.0.0.0:443"              # REALITY 入站的公开地址
-   server_name = "www.bing.com"         # SNI，两端必须一致
-   dest = "www.bing.com:443"            # 借证书用的真实 HTTPS 站点
-   private_key = "<keygen 的 private_key>"
-   short_id = "<keygen 的 short_id>"     # 两端必须一致
+   listen = "0.0.0.0:443"              # public address of the REALITY inbound
+   server_name = "www.example.com"      # SNI, must match on both sides
+   dest = "www.example.com:443"         # real HTTPS site whose handshake is borrowed
+   private_key = "<private_key from keygen>"
+   short_id = "<short_id from keygen>"   # must match on both sides
    fingerprint = "chrome"
    ```
 
-   **client.toml**（家里）：
+   **client.toml** (bridge):
 
    ```toml
-   server_addr = "<中继公网地址>:443"    # = 中继 [transport].listen 的地址
-   token = "<和 server.toml 一致>"        # VLESS UUID 由 token 派生，不用另配
-   # socks5 不用写：内置传输自带一个进程内 SOCKS5
+   server_addr = "<relay public address>:443"   # = the relay's [transport].listen
+   token = "<same as server.toml>"               # the VLESS UUID is derived from it
+   # socks5 is not needed: the embedded transport ships an in-process SOCKS5
 
    [transport]
    type = "reality"
-   server_name = "www.bing.com"          # SNI，两端必须一致
-   public_key = "<keygen 的 public_key>"
-   short_id = "<keygen 的 short_id>"      # 两端必须一致
+   server_name = "www.example.com"       # SNI, must match on both sides
+   public_key = "<public_key from keygen>"
+   short_id = "<short_id from keygen>"    # must match on both sides
    fingerprint = "chrome"
-   target = "127.0.0.1:19201"            # 中继的通道监听地址
+   target = "127.0.0.1:19201"            # the relay's channel listener
    ```
 
-3. 启动（先中继，后家里）：
+3. Start the relay first, then the bridge:
 
    ```bash
-   # 中继
+   # relay
    mptp server -c /etc/mptp/server.toml
-   # 家里
+   # bridge
    mptp client -c /etc/mptp/client.toml
    ```
 
-   中继启动时会先探测 `dest` 站点的握手（最多等 15 秒），探测一直没完成会直接
-   报错退出。
+   On startup the relay probes the `dest` site's handshake first (waiting up to 15
+   seconds); if that never completes it exits with an error.
 
-4. 验证：
+4. Verify:
 
    ```bash
-   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19200/  # server 侧
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19200/  # server side
    mptp check -c /etc/mptp/server.toml
    ```
 
-   通道建立是毫秒级的：REALITY 的握手形状在启动时就已经预热好，
-   不用把代价留给第一条通道。
+   Channel establishment is on the order of milliseconds: the REALITY handshake shape is
+   warmed up at startup, so the first channel does not pay for it.
 
-字段说明、两端一致性清单、`dest` 站点的要求与排错见 `docs/TRANSPORT.md`。
+Field reference, the two-sides-must-match checklist, `dest` requirements, and
+troubleshooting are in `docs/TRANSPORT.md`.
 
-### 方式 B：外置 Xray（旧方式，仍然兼容）
+### Option B: external Xray (legacy, still supported)
 
-配置里不写 `[transport]` 就是这条路径：家里另外跑一个 Xray REALITY 客户端暴露
-本地 SOCKS5，中继另外跑一个 Xray REALITY 入站把连接转到通道监听器，
-mptp 两端之间走普通 TCP 通道。
+Omitting `[transport]` selects this path: a separate Xray REALITY client on the bridge
+exposes a local SOCKS5, a separate Xray REALITY inbound on the relay forwards
+connections to the channel listener, and mptp speaks plain TCP between them.
 
-1. 家里机器启动 Xray 客户端，暴露本地 SOCKS5（例如 `127.0.0.1:11081`），
-   通过 REALITY 连接 HK 的入站；
-2. HK：
+1. Start an Xray client on the bridge exposing a local SOCKS5 (e.g. `127.0.0.1:11081`),
+   connecting to the relay's inbound over REALITY.
+2. On the relay:
 
    ```bash
    mptp server -c /etc/mptp/server.toml
    ```
 
-3. 家里（client.toml 里要写 `socks5 = "127.0.0.1:11081"`）：
+3. On the bridge (set `socks5 = "127.0.0.1:11081"` in client.toml):
 
    ```bash
    mptp client -c /etc/mptp/client.toml
    ```
 
-4. 验证：
+4. Verify:
 
    ```bash
-   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19200/  # server 侧
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19200/  # server side
    mptp check -c /etc/mptp/server.toml
    ```
 
-## 配置
+## Configuration
 
-见 `conf/server.example.toml`、`conf/client.example.toml`。
+See `conf/server.example.toml` and `conf/client.example.toml`.
 
-| 服务端 | 说明 |
+| Server | Meaning |
 |---|---|
-| `channel_listen` | 通道监听地址（**不要公网开放**，只允许 relay 本机来源）。启用 `[transport]` 时**必须**是回环地址，写公网地址启动会直接报错 |
-| `token` | 通道认证 token（HMAC 握手）；**两端必须一致**，REALITY 的 VLESS UUID 也由它派生 |
-| `pool_size` | 期望维持的快通道数量（建议 ≥ 并发连接数/4） |
-| `probe_bytes` / `probe_threshold_mbps` | 探测大小（必须是 256KiB 的整数倍且 ≤ 1MiB）与快通道阈值 |
-| `quick_reject_ms` | 首块探测超过该时长直接判慢（加速预热） |
-| `reprobe_interval_seconds` | 空闲通道周期复检间隔（**写 0 = 关闭**；不写则用默认 60s） |
-| `metrics_listen` | Prometheus 文本指标监听（空 = 关闭） |
-| `queue_timeout_seconds` | 无快通道时用户连接排队时长 |
-| `stripe_width` | 一条业务连接摊到几条通道（**默认 1 = 关闭**；2–16 开启条带化） |
-| `[[listeners]]` | nginx upstream 指向的本地端口 → 名字 |
-| `[transport]` | 内置 REALITY 传输段（见下）；**不写 = 关闭内置传输**，退回普通 TCP 通道 |
+| `channel_listen` | Channel listener address (**never expose publicly**; only the relay host should reach it). With `[transport]` enabled it **must** be a loopback address — a public address is rejected at startup |
+| `token` | Channel auth token (HMAC handshake); **must match on both sides**. The REALITY VLESS UUID is derived from it too |
+| `pool_size` | Target number of fast channels to keep (suggest ≥ concurrent connections / 4) |
+| `probe_bytes` / `probe_threshold_mbps` | Probe size (a multiple of 256 KiB, ≤ 1 MiB) and the fast-channel threshold |
+| `quick_reject_ms` | Reject a channel whose first probe chunk takes longer than this (speeds up warm-up) |
+| `reprobe_interval_seconds` | Re-probe interval for idle channels (**0 = disabled**; omitted = default 60 s) |
+| `metrics_listen` | Prometheus text metrics listener (empty = disabled) |
+| `queue_timeout_seconds` | How long a user connection queues while no fast channel exists |
+| `stripe_width` | How many channels one business connection is spread over (**default 1 = off**; 2–16 enables striping) |
+| `[[listeners]]` | Local port that an nginx upstream points at, plus a name |
+| `[transport]` | Embedded transport block (see below); **omitted = disabled**, falling back to plain TCP channels |
 
-| 客户端 | 说明 |
+| Client | Meaning |
 |---|---|
-| `server_addr` | server 地址；**有 `[transport]` 时写中继的公开地址**（内置传输用它去连中继，不是通道监听端口） |
-| `socks5` | 本地 Xray SOCKS5（空 = 直连，仅测试用）；**有 `[transport]` 时不用写**，内置传输自带进程内 SOCKS5 |
-| `pool_size` | 并发通道数 |
-| `[[proxies]]` | 名字必须与 server 的 listener 一一对应 |
-| `[transport]` | 内置 REALITY 传输段（见下） |
+| `server_addr` | Server address; **with `[transport]`, use the relay's public address** (the embedded transport dials that, not the channel listener port) |
+| `socks5` | Local Xray SOCKS5 (empty = direct, test use only); **not needed with `[transport]`**, which ships an in-process SOCKS5 |
+| `pool_size` | Number of concurrent channels |
+| `[[proxies]]` | Names must correspond one-to-one with the server's listeners |
+| `[transport]` | Embedded transport block (see below) |
 
-### `[transport]` 字段
+### `[transport]` fields
 
-| 服务端 `[transport]` | 说明 |
+| Server `[transport]` | Meaning |
 |---|---|
-| `type` | `"reality"`（目前只有这一种） |
-| `listen` | REALITY 入站对外监听的公开地址，例如 `"0.0.0.0:443"` |
-| `server_name` | SNI，**两端必须一致** |
-| `dest` | 借证书用的真实 HTTPS 站点（`host:port`），要求 TLS 1.3 + X25519 |
-| `private_key` | 中继的 REALITY 私钥（`mptp keygen` 生成） |
-| `short_id` | 两端必须一致的短 ID（hex、偶数长度、≤ 16 字符） |
-| `fingerprint` | 客户端模拟的 TLS 指纹，默认 `"chrome"`（中继侧用不上） |
+| `type` | `"reality"`, `"tls"` or `"ws"` |
+| `listen` | Public address the inbound listens on, e.g. `"0.0.0.0:443"` |
+| `server_name` | SNI, **must match on both sides** |
+| `dest` | Real HTTPS site whose handshake is borrowed (`host:port`); needs TLS 1.3 + X25519 |
+| `private_key` | The relay's REALITY private key (from `mptp keygen`) |
+| `short_id` | Short id, identical on both sides (hex, even length, ≤ 16 chars) |
+| `fingerprint` | TLS fingerprint the client impersonates; default `"chrome"` (unused on the relay) |
+| `certificate_file` / `key_file` | Certificate and key for the `tls` transport (both or neither) |
+| `path` | HTTP path for the `ws` transport |
 
-| 客户端 `[transport]` | 说明 |
+| Client `[transport]` | Meaning |
 |---|---|
-| `type` | `"reality"`（目前只有这一种） |
-| `server_name` | SNI，**两端必须一致** |
-| `public_key` | 中继 REALITY 私钥对应的公钥 |
-| `short_id` | 两端必须一致的短 ID |
-| `fingerprint` | 模拟的 TLS 指纹，默认 `"chrome"` |
-| `target` | 隧道内请求的地址，默认 `"127.0.0.1:19201"`；**只有中继跑外置 Xray 时才重要** |
+| `type` | `"reality"`, `"tls"` or `"ws"` |
+| `server_name` | SNI, **must match on both sides** |
+| `public_key` | Public key matching the relay's REALITY private key |
+| `short_id` | Short id, identical on both sides |
+| `fingerprint` | TLS fingerprint to impersonate; default `"chrome"` |
+| `path` | HTTP path for the `ws` transport |
+| `target` | Address requested inside the tunnel; default `"127.0.0.1:19201"`; only matters when the relay runs an external Xray |
 
-完整细节见 `docs/TRANSPORT.md`。
+Full details are in `docs/TRANSPORT.md`.
 
-## 内置传输（`[transport]`）
+## Embedded transport (`[transport]`)
 
-### 两种传输类型：`tls`（推荐）和 `reality`
+### Transport types: `ws`, `tls` and `reality`
 
-| `type` | 证书 | 适合 |
+| `type` | Certificate | Good for |
 |---|---|---|
-| **`tls`** | 中继自己域名的**真证书**，客户端验得过 | 有域名、能申请公共 CA 证书（推荐） |
-| `reality` | 借来的握手，证书对公网 CA **验不过** | 没有域名 |
+| **`ws`** | Terminated by a web server in front; the tunnel hides behind a path on that site | Hiding the tunnel inside an existing site |
+| **`tls`** | The relay's own domain and a real certificate the client can verify | You have a domain and a public-CA certificate |
+| `reality` | A borrowed handshake; the certificate does **not** verify against public CAs | You have no domain |
 
-家宽的 DPI 会把「证书验不过」的加密长连接限速，而且限的是**这一类流量的总量**，
-不是每流上限——所以多开通道也不能突破。有域名就用 `tls`：
+Some ISP traffic inspection treats encrypted long-lived connections with a
+non-verifying certificate chain differently from ordinary HTTPS, so the choice of
+transport affects how much throughput you keep. If you have a domain, prefer `tls`:
 
 ```toml
-# 中继侧
+# relay side
 [transport]
 type = "tls"
-listen = "127.0.0.1:7003"                    # 建议留在回环，前面用 nginx/haproxy 按 SNI 转
+listen = "127.0.0.1:7003"                    # keep on loopback; front it with nginx/haproxy by SNI
 server_name = "mptp.example.com"
 certificate_file = "/etc/letsencrypt/live/example.com/fullchain.pem"
 key_file = "/etc/letsencrypt/live/example.com/privkey.pem"
 
-# 家里侧
+# bridge side
 [transport]
 type = "tls"
-server_name = "mptp.example.com"             # 两端必须一致
+server_name = "mptp.example.com"             # must match
 fingerprint = "chrome"
 target = "127.0.0.1:19201"
 ```
 
-要点：
+Points to note:
 
-- **证书链必须验得过**。用公共 CA 签的证书（Let's Encrypt 等），客户端
-  按系统根证书验。中继监听留在回环、前面用 nginx/haproxy 按 SNI 分流，这样
-  流量从 **443** 出去——只有 443 上的、验得过证书的 TLS 不被限速。
-- **`tls` 类型不需要密钥对**：`mptp keygen` 是给 `reality` 用的。
-- VLESS UUID 仍然由 `token` 派生，两端一致就行。
+- **The certificate chain must verify.** Use a certificate signed by a public CA
+  (Let's Encrypt and friends); the client verifies against the system roots. Keeping the
+  relay listener on loopback and fronting it with nginx/haproxy by SNI lets the traffic
+  leave on **443**, which is what keeps it looking like ordinary HTTPS.
+- **The `tls` type needs no key pair** — `mptp keygen` is for `reality`.
+- The VLESS UUID is still derived from `token`, so only that has to match.
 
-### 为什么现在能做到「一个二进制 + 一份配置」
+### Why "one binary + one config" is now possible
 
-以前这套部署是**两个进程、两份配置**：家里跑一个 Xray（REALITY 客户端，暴露
-SOCKS5），中继跑一个 Xray（REALITY 入站，把连接转到 mptp 的通道监听），
-mptp 自己只管通道池和选路。除了要装两个东西，Xray 那份配置还得和 mptp 的
-配置对得上（端口、密钥、监听地址），改一个地方容易忘另一个。
+This deployment used to be **two processes and two configs**: an Xray process on the
+bridge (REALITY client exposing SOCKS5) and another on the relay (REALITY inbound
+forwarding to mptp's channel listener), with mptp only handling the channel pool and
+selection. Besides installing two things, the Xray config had to stay consistent with
+mptp's (ports, keys, listen addresses), and changing one place meant remembering the
+other.
 
-现在 REALITY 内核（Xray core v1.260327.0）**编进了 mptp 二进制**，
-传输配置写进 mptp 自己的 TOML：
+Now the REALITY core (Xray core v1.260327.0) is **compiled into the mptp binary**, and
+the transport config lives in mptp's own TOML:
 
-- **中继**：`[transport]` 段声明 REALITY 入站，内置传输把收到的连接全部重定向到
-  它自己的通道监听器（所以中继不是开放代理）；
-- **家里**：`[transport]` 段声明 REALITY 出站，内置传输自带一个进程内 SOCKS5
-  （只监听 `127.0.0.1` 的临时端口），mptp 的 bridge 代码一行没改——它照样说
-  SOCKS5，只是对面接的是内置传输而不是外部 Xray；
-- 通道探测、smux 复用、选路、条带化这些逻辑**完全不变**，变的只是"通道怎么被
-  建立起来"。
+- **Relay**: the `[transport]` block declares a REALITY inbound; the embedded transport
+  redirects every accepted connection to its own channel listener (so the relay is not
+  an open proxy).
+- **Bridge**: the `[transport]` block declares a REALITY outbound; the embedded transport
+  ships an in-process SOCKS5 on an ephemeral loopback port. The mptp bridge code is
+  unchanged — it still speaks SOCKS5, it just talks to the embedded transport instead of
+  an external Xray.
+- Channel probing, smux multiplexing, selection and striping are **completely unchanged**;
+  only *how a channel gets established* differs.
 
-**UUID 不用配**：REALITY 需要的 VLESS UUID 由 mptp 的 `token` 派生
-（`config.UUIDFromToken`）。两端同一个 `token` 就得到同一个 UUID，
-所以**只维护一个密钥**。
+**No UUID to configure**: the VLESS UUID REALITY needs is derived from mptp's `token`
+(`config.UUIDFromToken`). The same `token` on both sides yields the same UUID, so there
+is **one secret to maintain**.
 
-### 两端必须一致的东西
+### What must match on both sides
 
-| 值 | 中继侧 | 家里侧 |
+| Value | Relay | Bridge |
 |---|---|---|
-| `server_name`（SNI） | `[transport].server_name` | `[transport].server_name` |
+| `server_name` (SNI) | `[transport].server_name` | `[transport].server_name` |
 | `short_id` | `[transport].short_id` | `[transport].short_id` |
-| `token`（派生 VLESS UUID） | 顶层 `token` | 顶层 `token` |
-| REALITY 密钥对 | `[transport].private_key` | `[transport].public_key` |
-| `fingerprint` | 用不上 | `[transport].fingerprint` |
+| `token` (derives the VLESS UUID) | top-level `token` | top-level `token` |
+| REALITY key pair | `[transport].private_key` | `[transport].public_key` |
+| `fingerprint` | unused | `[transport].fingerprint` |
 
-另外：中继的 `[transport].listen` 必须和家里 `server_addr` 对得上——
-**`server_addr` 写的是中继的公开地址**（`listen` 那个），不是通道监听端口。
+Also: the relay's `[transport].listen` must line up with the bridge's `server_addr` —
+**`server_addr` is the relay's public address** (the `listen` one), not the channel
+listener port.
 
-### `dest` 站点的要求
+### Requirements on the `dest` site
 
-`dest` 是 REALITY **借证书**用的真实 HTTPS 站点，硬性要求：
+`dest` is a real HTTPS site whose handshake REALITY **borrows**. It must:
 
-- 必须支持 **TLS 1.3**；
-- 必须接受 **X25519 系列的 key share**。
+- support **TLS 1.3**, and
+- accept an **X25519-family key share**.
 
-不是所有站点都满足——这是 REALITY 自身的约束，不是 mptp 加的。
-中继启动时会**先预检**这个站点（连一下、做一次 TLS 1.3 握手），再等 REALITY
-探测出它的握手形状（最多等 15 秒）；任何一步不通都直接报错退出，不会等到建通道
-时才发现：
+Not every site qualifies — that is a REALITY constraint, not something mptp adds. At
+startup the relay **pre-checks** the site (connects, does one TLS 1.3 handshake) and then
+waits for REALITY to learn its handshake shape (up to 15 seconds). Any failure exits
+immediately rather than surfacing later when a channel is established:
 
 ```
-server: transport: the site "www.bing.com:443" is not reachable: ...
-server: transport: the site "www.bing.com:443" does not answer with TLS 1.3: ...
-server: transport: the site "www.bing.com:443" did not answer the handshake probe
+server: transport: the site "www.example.com:443" is not reachable: ...
+server: transport: the site "www.example.com:443" does not answer with TLS 1.3: ...
+server: transport: the site "www.example.com:443" did not answer the handshake probe
 ```
 
-选站点的办法、常见坑和错误信息对照表见 `docs/TRANSPORT.md`。
+How to choose a site, common pitfalls, and an error-message reference are in
+`docs/TRANSPORT.md`.
 
-## 协议 v1
+## Protocol v1
 
 ```
 magic "MPTP" (4) | version (1) | type (1) | payload len (4, LE) | payload
 ```
 
-| 帧 | 方向 | 说明 |
+| Frame | Direction | Meaning |
 |---|---|---|
-| `HELLO` | client→server | `nonce(16) || HMAC-SHA256(token, nonce)(32)` |
-| `HELLO_OK` / `AUTH_ERR` | server→client | 认证结果 |
-| `PING` | server→client | 8 字节随机 nonce，用于测 RTT |
-| `PONG` | client→server | 原样回显 `PING` 的 payload |
-| `PROBE` | server→client | `uint32 n`，要求回环 n 字节（256KB 一块） |
-| `PROBE_ACK` | client→server | 每块 256KB，共 n/256KB 帧；relay 只用后半段计算速率 |
+| `HELLO` | client → server | `nonce(16) \|\| HMAC-SHA256(token, nonce)(32)` |
+| `HELLO_OK` / `AUTH_ERR` | server → client | Authentication result |
+| `PING` | server → client | 8 random bytes, used to measure RTT |
+| `PONG` | client → server | Echoes the `PING` payload verbatim |
+| `PROBE` | server → client | `uint32 n`; asks for `n` bytes echoed back in 256 KB chunks |
+| `PROBE_ACK` | client → server | One 256 KB chunk per frame, `n/256KB` frames; the relay measures only the second half |
 
-握手时 server 把 `PING` 和 `PROBE` **背靠背**发出：client 读到 `PING` 立刻回 `PONG`，
-不等 `PROBE`，所以测 RTT **不额外消耗一个 RTT**，也不拖慢握手。`PONG` 的 payload
-必须与 `PING` 完全一致，否则说明会话已经错位，该通道直接丢弃。
+During the handshake the server sends `PING` and `PROBE` **back to back**: the client
+answers `PONG` as soon as it reads `PING` without waiting for `PROBE`, so measuring RTT
+costs **no extra round trip** and does not slow the handshake. The `PONG` payload must
+match the `PING` exactly; otherwise the session has desynchronised and the channel is
+dropped.
 
-探测通过后，该 TCP 连接升级为 smux 会话；每个业务连接是一个 smux stream，
-stream 首行是 `OPEN <proxy-name>`，client 回复 `OK` 或 `ERR <reason>`，随后为原始字节流。
+Once the probe passes, the TCP connection is upgraded to an smux session. Every business
+connection is one smux stream whose first line is `OPEN <proxy-name>`; the client replies
+`OK` or `ERR <reason>`, followed by raw bytes.
 
-复检走的是同一条 stream 上的**命令序列**，不是一条一个命令：
+Re-probing uses a **command sequence** on one stream rather than one command per stream:
 
-| 命令 | 方向 | 说明 |
+| Command | Direction | Meaning |
 |---|---|---|
-| `PING` | server→client | 复检时刷新 RTT，client 回 `PONG` |
-| `PROBE <n>` | server→client | 回环 n 字节，用来复测速率 |
-| `OPEN <name>` | server→client | 打开业务连接（单通道） |
-| `OPEN <name> <transfer-id> <width>` | server→client | 打开业务连接（条带化，`width` 条通道共用） |
+| `PING` | server → client | Refresh RTT during re-probe; client replies `PONG` |
+| `PROBE <n>` | server → client | Echo `n` bytes to re-measure the rate |
+| `OPEN <name>` | server → client | Open a business connection (single channel) |
+| `OPEN <name> <transfer-id> <width>` | server → client | Open a business connection (striped over `width` channels) |
 
-命令与后续的裸字节共用同一个 `bufio.Reader`——新建一个 reader 会把上一个 reader
-已经缓冲的字节丢掉，导致探测长度错位或隧道首段字节丢失。
+The commands and the raw bytes that follow share the same `bufio.Reader` — creating a new
+reader would discard bytes the previous one had already buffered, desynchronising the
+probe length or losing the first bytes of the tunnel.
 
-### 条带化的数据阶段
+### Striped data phase
 
-条带化连接在命令阶段之后分成两个方向：
+After the command phase a striped connection splits into two directions:
 
-- **请求方向**（server→client）：裸字节，走第一条 stream。请求没有块头，也就没有
-  顺序信息，没法摊开，所以只走一条；
-- **响应方向**（client→server）：每条 stream 上一串**块**：
+- **Request direction** (server → client): raw bytes on the first stream. Requests carry
+  no block header and therefore no ordering information, so they cannot be spread out and
+  ride one channel only.
+- **Response direction** (client → server): a series of **blocks** on every stream:
 
   ```
   seq (uint32, LE) | len (uint32, LE) | payload
   ```
 
-  `seq` 是**整条连接内全局递增**的块序号。bridge 按 `seq % width` 把块轮转分摊到
-  各条通道，各条通道是独立的 TCP 流，到达顺序不保证，relay 靠 `seq` 还原顺序。
+  `seq` is a block sequence number that increases across the whole connection. The bridge
+  distributes blocks by `seq % width` across the channels. Each channel is an independent
+  TCP flow, so arrival order is not guaranteed; the relay restores order by `seq`.
 
-relay 侧的重组器对内存有上限：乱序缓存 64MiB（超了说明通道严重失衡，判定整条连接
-失败），就绪队列 4MiB（写侧跟不上时让读取方阻塞，形成对用户的背压而不是无限缓存）。
-所有 stream 都结束后会先把缓存里的块刷完；如果中间缺号，判定响应被截断，整条连接
-失败——悄悄少发一段字节比直接失败更糟。
+The relay-side reassembler is bounded: 64 MiB of out-of-order buffering (exceeding it
+means the channels are badly unbalanced and the whole connection is failed), and a 4 MiB
+ready queue (when the writer cannot keep up the reader blocks, giving the user back-pressure
+instead of unbounded buffering). After all streams end, buffered blocks are flushed first;
+a missing sequence number means the response was truncated and the connection fails —
+silently dropping a segment is worse than failing loudly.
 
-## 设计原则
+## Design principles
 
-- **不自己实现加密**：外层用 Xray REALITY（伪装成普通 HTTPS），本项目只做多路选路；
-  REALITY 内核是**直接编进二进制**的第三方内核（Xray core v1.260327.0），
-  mptp 不自己实现任何加密算法；
-- **v1 只做 TCP**：现有隧道全部是 TCP；UDP 预留扩展位（`transport.go` 里 `udp: false`），
-  需要时再开；
-- **不做开放代理**：server 只能请求 client 已声明的 proxy 名字；通道端口不应暴露公网；
-- **keepalive 5 秒**：家宽到中继的链路上有中间设备会清理空闲连接。smux 的 keepalive
-  间隔必须短于这个清理窗口，否则通道被掐断 → 桥侧重连 → 池子被死通道占满 →
-  新通道以「池满」被丢弃，形成雪崩。通道上一直有流量，中间设备就不会去清理它；
-- **frp 保留**：作为 OOB 与回滚通道。
+- **No home-grown crypto.** The outer layer is Xray REALITY (indistinguishable from
+  ordinary HTTPS), and the REALITY core is a third-party kernel **compiled into the
+  binary** (Xray core v1.260327.0). mptp implements no cryptographic algorithm itself.
+- **TCP only in v1.** All tunnels are TCP today; UDP is reserved (`udp: false` in
+  `transport.go`) and can be enabled when needed.
+- **Not an open proxy.** The server can only request proxy names the client already
+  declared, and the channel port should never be exposed publicly.
+- **5-second keepalive.** Links often have a middlebox that reaps idle connections. The
+  smux keepalive interval must be shorter than that window; otherwise channels get cut →
+  the bridge reconnects → dead channels fill the pool → new channels are rejected as
+  "pool full", an avalanche. With traffic always flowing, the middlebox leaves it alone.
+- **frp stays available** as an out-of-band and rollback path.
 
-> 实测数据、延迟归因、性能结论不放在 README 里，统一存在私有知识库
-> （`mptp-knowledge`）。README 只保留架构叙述和操作教程。
+## Choosing a transport
 
-## 三种传输类型怎么选
-
-| type | 长什么样 | 适合 |
+| type | What it looks like | Good for |
 |---|---|---|
-| `tls` | 中继自己终结 TLS，用自己的域名和真证书 | 自己的域名，愿意单独开一个 SNI |
-| `ws` | TLS 由前面的 web 服务器终结，隧道藏在站点的某个路径后面 | 想把隧道藏在现有站点里 |
-| `reality` | 借用第三方的 TLS 握手 | 没有自己的域名 |
+| `tls` | The relay terminates TLS itself with its own domain and a real certificate | You have a domain and can dedicate an SNI |
+| `ws` | TLS is terminated by a web server in front; the tunnel hides behind a path | Hiding the tunnel inside an existing site |
+| `reality` | Borrows a third party's TLS handshake | You have no domain |
 
-`ws` 从外面看就是一次普通的 HTTPS 访问：证书验得过，路径混在站点自己的
-路径里，主动探测只会看到那个站点。代价是 TLS 的终结要交给 web 服务器，
-所以中继前面得有一个（nginx、caddy 都行）。
+From the outside `ws` looks like an ordinary HTTPS visit: the certificate verifies and the
+path sits among the site's own paths, so an active prober only sees that site. The
+trade-off is that TLS termination moves to the web server, so the relay needs one in
+front (nginx or caddy will do).
 
 ```toml
-# 中继：只说明文 WebSocket，TLS 交给前面的 web 服务器
+# relay: plain WebSocket only; TLS is left to the web server in front
 [transport]
 type = "ws"
 listen = "127.0.0.1:7003"
 server_name = "mptp.example.com"
 path = "/mptp-tunnel"
 
-# 桥侧：直连那个 web 服务器的 443
+# bridge: dial that web server on 443
 [transport]
 type = "ws"
 server_name = "mptp.example.com"
 path = "/mptp-tunnel"
 ```
 
-web 服务器那边要把这个路径转给中继（nginx）：
+On the web server, forward that path to the relay (nginx):
 
 ```nginx
 location = /mptp-tunnel {
@@ -422,86 +479,100 @@ location = /mptp-tunnel {
 }
 ```
 
-## 多站点（按 frp 模式）
+## Multiple sites (frp-style)
 
-mptp 和 frp 一样是**一个 client 对一个 server**：需要连几个站点，就跑几组
-（relay + client），各自一份配置。**client 不监听任何端口**，所以同一台机器上
-跑多个 client 实例零端口冲突。
+Like frp, mptp is **one client to one server**: to reach N sites, run N pairs
+(relay + client), each with its own config. **The client listens on no ports**, so
+several client instances can coexist on one machine without port conflicts.
 
 ```
-家里（bridge）                     HK（中继）            JP（中继）
-mptp client (hk.toml)  ─────────▶ mptp server (hk.toml)
-mptp client (jp.toml)  ─────────▶                     mptp server (jp.toml)
+bridge                          relay-a                relay-b
+mptp client (a.toml)  ─────────▶ mptp server (a.toml)
+mptp client (b.toml)  ─────────▶                       mptp server (b.toml)
 ```
 
-每组各自独立的 token、通道池、指标。中继侧仍只发送 proxy 名字，不会指挥
-client 连接任意地址。
+Each pair has its own token, channel pool and metrics. The relay side still only sends
+proxy names and never asks the client to dial an arbitrary address.
 
-## 与 frp 的关系
+## Relationship to frp
 
-mptp 借用了 frp 的"控制/数据连接分离 + work conn 池 + 声明式配置"的思路，
-但补上了 frp 缺失的能力：**按实测吞吐选路**（frp 的 work conn 池是 FIFO，健康检查只看连通性），
-以及**条带化**（一条业务连接拆块摊到多条通道，突破单连接限速）。
+mptp borrows frp's ideas of separating control from data, pooling work connections, and
+declarative configuration, and adds what frp lacks: **throughput-aware channel
+selection** (frp's work-conn pool is FIFO and its health check only looks at
+reachability) and **striping** (splitting one business connection across several
+channels so a single connection is no longer capped by one channel).
 
-> 两者的实测差距、延迟归因、优化方案都记在私有知识库 `mptp-knowledge` 里。
-> 仓库内不放这些数据（含真实 IP / 域名 / token）。
+## Metrics (Prometheus text format)
 
-## 指标（Prometheus 文本格式）
+With `metrics_listen` set, `http://<addr>/metrics` exposes:
 
-`metrics_listen` 启用后访问 `http://<addr>/metrics`：
-
-| 指标 | 类型 | 说明 |
+| Metric | Type | Meaning |
 |---|---|---|
-| `mptp_channels_healthy` | gauge | 当前健康通道数 |
-| `mptp_channel_rate_mbps{id}` | gauge | 每条通道最近一次实测速率 |
-| `mptp_channel_rtt_ms{id}` | gauge | 每条通道最近一次实测往返时延 |
-| `mptp_channel_streams{id}` | gauge | 每条通道当前活跃业务流数 |
-| `mptp_streams_active` | gauge | 活跃业务流数 |
-| `mptp_stripe_width` | gauge | 当前配置的条带宽度（1 = 关闭） |
-| `mptp_striped_transfers_total` | counter | 条带化连接数 |
-| `mptp_channel_accepted_total` | counter | 通过探测入池的通道数 |
-| `mptp_channel_slow_dropped_total` | counter | 建立时探测太慢被丢弃的通道数 |
-| `mptp_channel_reprobe_ok_total` | counter | 复检通过的次数 |
-| `mptp_channel_reprobe_slow_dropped_total` | counter | 复检退化被移出池的次数 |
-| `mptp_user_conns_total` / `mptp_user_conns_rejected_total` | counter | 用户连接总数 / 无通道被拒数 |
-| `mptp_uptime_seconds` | gauge | 进程运行时长 |
+| `mptp_channels_healthy` | gauge | Currently healthy channels |
+| `mptp_channel_rate_mbps{id}` | gauge | Last measured rate per channel |
+| `mptp_channel_rtt_ms{id}` | gauge | Last measured round-trip time per channel |
+| `mptp_channel_streams{id}` | gauge | Active business streams per channel |
+| `mptp_streams_active` | gauge | Active business streams |
+| `mptp_stripe_width` | gauge | Configured stripe width (1 = off) |
+| `mptp_striped_transfers_total` | counter | Striped connections |
+| `mptp_channel_accepted_total` | counter | Channels admitted to the pool |
+| `mptp_channel_slow_dropped_total` | counter | Channels dropped as too slow at establishment |
+| `mptp_channel_reprobe_ok_total` | counter | Successful re-probes |
+| `mptp_channel_reprobe_slow_dropped_total` | counter | Channels removed from the pool after degrading |
+| `mptp_user_conns_total` / `mptp_user_conns_rejected_total` | counter | User connections / rejected for lack of a channel |
+| `mptp_uptime_seconds` | gauge | Process uptime |
 
-## 状态
+## Status
 
-- **P1（已完成）**：单二进制、通道池、吞吐探测、smux 复用、声明式配置、静态编译；
-- **P2（已完成）**：Prometheus 指标、周期复检 + 慢通道 drain、快速拒绝预热优化、
-  客户端探测应答、错峰启动、e2e 覆盖指标与复检；
-- **P3（进行中）**：
-  - ✅ **RTT 测量**：握手期用 `PING`/`PONG` 测每条通道的往返时延，复检时刷新；
-  - ✅ **带宽/时延感知选路**：按预计完成时间打分选通道，事件唤醒代替 20ms 轮询；
-  - ✅ **goreleaser 发布**：多架构产物 + checksum + GitLab Release，见 `docs/RELEASE.md`；
-  - ⬜ 平滑重载（SIGHUP）：改阈值/加 listener 不重启（改 listener 目前要重启）；
-  - ⬜ 可选 mTLS：外层已是 REALITY，收益有限，优先级低；
-  - ⬜ 24h 浸泡测试、灰度上生产；
-- **P4（已完成）**：**条带化（striping）**——一条业务连接拆成块摊到多条通道上，
-  单条流不再被单条通道的速率卡住。
-  `stripe_width` 控制宽度，**默认 1 = 关闭**；生产环境建议设成 `4`（8 条池留一半余量），
-  上线前请先在真链路上做 A/B 实测。
-- **P5（待做）**：
-  - ⬜ 平滑重载（SIGHUP）：改阈值/加 listener 不重启（改 listener 目前要重启）；
-  - ⬜ 条带化的链路容错：中途掉一条通道目前整条连接失败，可以考虑降级到剩余通道
-    （需要给块加"流边界"标记才能安全续传）；
-  - ⬜ 可选 mTLS：外层已是 REALITY，收益有限，优先级低；
-  - ⬜ 24h 浸泡测试、灰度上生产。
-- **P6（已完成）**：**内置 Xray 传输**——Xray core v1.260327.0 编进二进制，
-  REALITY 传输用 `[transport]` 段声明，**一个二进制 + 一份配置**即可部署，
-  不再需要两端各跑一个 Xray 进程、各维护一份 Xray 配置。
-  VLESS UUID 由 `token` 派生，**只维护一个密钥**；`mptp keygen` 生成密钥对和短 ID；
-  启动时预热握手形状，通道建立是毫秒级的。
-  外置 Xray 的老路径仍然兼容（不写 `[transport]` 即启用）。
-  细节见 `docs/TRANSPORT.md`。
+- **P1 (done)** — single binary, channel pool, throughput probing, smux multiplexing,
+  declarative config, static build.
+- **P2 (done)** — Prometheus metrics, periodic re-probe with slow-channel drain,
+  quick-reject warm-up, client-side probe answering, staggered start, e2e coverage of
+  metrics and re-probing.
+- **P3 (done)** — RTT measurement via `PING`/`PONG` at handshake and on re-probe;
+  bandwidth/latency-aware selection scoring by expected completion time with event-driven
+  wakeups instead of a 20 ms poll; goreleaser releases (multi-arch artifacts, checksums,
+  GitLab releases — see `docs/RELEASE.md`).
+- **P4 (done)** — **striping**: one business connection split into blocks across several
+  channels so a single stream is no longer capped by one channel. Controlled by
+  `stripe_width`, **default 1 = off**; a width of `4` is a reasonable production starting
+  point. Benchmark on your own link before enabling it.
+- **P6 (done)** — **embedded transport**: Xray core v1.260327.0 compiled into the binary,
+  the transport declared via `[transport]`, so deployment is **one binary + one config**.
+  The VLESS UUID is derived from `token`, so there is only one secret; `mptp keygen`
+  produces the key pair and short id; the handshake shape is warmed at startup so channels
+  come up in milliseconds. The external-Xray path remains supported (omit `[transport]`).
+  See `docs/TRANSPORT.md`.
+- **P5 (open)**:
+  - ⬜ Graceful reload (SIGHUP): change thresholds or add listeners without a restart
+    (changing listeners currently requires one).
+  - ⬜ Stripe fault tolerance: losing one channel fails the whole connection today; a
+    degrade-to-remaining-channels mode would need a stream-boundary marker in each block.
+  - ⬜ Optional mTLS: the outer layer is already REALITY, so the benefit is small.
+  - ⬜ 24 h soak test and a canary rollout.
 
-## 发布
+## Release
 
 ```bash
-make release-goreleaser    # 需要在打了 tag 的提交上跑
-make release-snapshot      # 本地预演：出产物但不发布
-make release-check         # 只校验 .goreleaser.yaml
+make release-goreleaser    # run on a tagged commit
+make release-snapshot      # local dry run: builds artifacts without publishing
+make release-check         # validate .goreleaser.yaml only
 ```
 
-细节见 `docs/RELEASE.md`。
+Details in `docs/RELEASE.md`.
+
+## License
+
+MIT — see `LICENSE`.
+
+This project embeds and links third-party components under their own licenses; see
+`THIRD-PARTY-NOTICES.md`, in particular **Xray-core, which is MPL 2.0**. mptp does not
+modify Xray-core sources; it consumes the module unmodified and only builds a
+configuration in memory.
+
+## Disclaimer
+
+mptp is a networking tool provided as-is, without warranty of any kind. You are
+responsible for how you deploy it: check that your use complies with the terms of service
+of any network you use it on and with the laws that apply to you. The authors are not
+responsible for misuse.

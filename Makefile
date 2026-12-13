@@ -1,13 +1,13 @@
 BIN     := mptp
 MODULE  := github.com/akmikolas/mptp
 
-# 源码里写死的版本号（internal/version/version.go）。
-# 注意：version.go 里的 Version 必须是 var 而不是 const，否则链接期没法用 -X 覆盖它。
+# Version string hardcoded in the source (internal/version/version.go).
+# Note: Version in version.go must be a var, not a const, or -X cannot override it at link time.
 VERSION := $(shell grep -oP 'Version\s*=\s*"\K[^"]+' internal/version/version.go)
 
-# 注入到二进制的版本号：优先用 git describe（打完 tag 就是 v0.3.0 这种），
-# 取不到时（比如没有 .git 目录的源码包、或者不是 git 仓库）回退到源码里的常量。
-# 去掉开头的 v 是为了跟 GoReleaser 保持一致（goreleaser 也把 v0.3.0 写成 0.3.0）。
+# Version injected into the binary: prefer git describe (after tagging it yields v0.3.0),
+# falling back to the source constant when unavailable (e.g. source tarball with no .git, or not a git repo).
+# The leading v is stripped to stay consistent with GoReleaser (it also writes v0.3.0 as 0.3.0).
 GIT_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
 ifeq ($(strip $(GIT_VERSION)),)
 BUILD_VERSION := $(VERSION)
@@ -15,12 +15,12 @@ else
 BUILD_VERSION := $(GIT_VERSION)
 endif
 
-# -s -w 去符号表；-X 注入版本号（路径必须是「模块路径/包路径.变量名」，
-# 版本常量在 internal/version 包里，不是 main）。
+# -s -w strips the symbol table; -X injects the version (the path must be "module path/package path.var name",
+# the version constant lives in the internal/version package, not main).
 LDFLAGS := -s -w -X '$(MODULE)/internal/version.Version=$(BUILD_VERSION)'
 GOFLAGS := -trimpath
 
-# GoReleaser 可执行文件路径，允许用 GORELEASER=/path/to/goreleaser 覆盖。
+# GoReleaser executable path; override with GORELEASER=/path/to/goreleaser.
 GORELEASER ?= goreleaser
 
 .PHONY: all build vet test fmt release release-goreleaser release-snapshot release-check clean
@@ -39,24 +39,24 @@ test:
 fmt:
 	gofmt -w cmd internal
 
-# 保留原有的手工打包目标：只出 linux 两个架构的 tar.gz，不发 Release。
-# 压缩包名字仍用源码里的 $(VERSION)；里面的二进制则带 $(BUILD_VERSION)（git describe）。
+# Keep the original manual packaging target: only tar.gz for the two linux architectures, no Release.
+# Archive names still use $(VERSION) from source; the binaries inside carry $(BUILD_VERSION) (git describe).
 release:
 	@mkdir -p dist
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o dist/$(BIN)-linux-amd64 ./cmd/mptp
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o dist/$(BIN)-linux-arm64 ./cmd/mptp
 	@cd dist && tar czf $(BIN)-$(VERSION)-linux-amd64.tar.gz $(BIN)-linux-amd64 && tar czf $(BIN)-$(VERSION)-linux-arm64.tar.gz $(BIN)-linux-arm64
 
-# 正式发布：多架构产物 + checksum + 自动发到 GitLab Release。
-# 必须在打了 tag 的提交上跑（goreleaser 靠 tag 推导版本号）。
+# Official release: multi-arch artifacts + checksum + automatic publishing to GitLab Release.
+# Must run on a tagged commit (goreleaser derives the version from the tag).
 release-goreleaser:
 	$(GORELEASER) release --clean
 
-# 本地预演：只出产物，不上传、不发 Release。
+# Local dry run: build artifacts only; no upload, no Release.
 release-snapshot:
 	$(GORELEASER) release --snapshot --clean
 
-# 只校验 .goreleaser.yaml 配置是否合法。
+# Only validates that the .goreleaser.yaml config is well-formed.
 release-check:
 	$(GORELEASER) check
 

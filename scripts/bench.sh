@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# 实测脚本：测一条已经跑起来的隧道的吞吐与时延。
+# Measurement script: measures throughput and latency of an already running tunnel.
 #
-# 在**中继**上执行（业务监听端口在本机）。脚本只做测量，不改任何配置。
+# Run it on the **relay** (the service listener port is local). It only measures and changes no config.
 #
-# 用法:
-#   scripts/bench.sh <要下载的 URL> [中继 metrics 地址] [并发数]
+# Usage:
+#   scripts/bench.sh <URL to download> [relay metrics address] [concurrency]
 #
-# 例:
+# Example:
 #   scripts/bench.sh http://127.0.0.1:19200/big.bin
 #   scripts/bench.sh http://127.0.0.1:19200/big.bin http://127.0.0.1:9911 8
 #
-# 并发数大于 1 时会同时开多条连接：每条连接摊到不同通道上，所以吞吐是通道池
-# 的总和；并发数为 1 时看的是单条连接能跑多快。
+# With concurrency > 1 several connections run at once; each is spread over different channels, so
+# throughput is the sum of the channel pool; with concurrency 1 you see a single connection's speed.
 #
-# 吞吐按**实际下载的字节数**算，所以 URL 指向多大就下多大，不用事先知道大小。
+# Throughput uses the **actual bytes downloaded**, so it fetches whatever the URL points to; no size needed upfront.
 
 set -euo pipefail
 
@@ -22,7 +22,7 @@ METRICS="${2:-http://127.0.0.1:9911}"
 CONCURRENCY="${3:-1}"
 
 if [[ -z "$URL" ]]; then
-	echo "用法: scripts/bench.sh <要下载的 URL> [metrics 地址] [并发数]" >&2
+	echo "Usage: scripts/bench.sh <URL to download> [metrics address] [concurrency]" >&2
 	exit 2
 fi
 if [[ ! "$URL" =~ ^https?:// ]]; then
@@ -32,9 +32,9 @@ if [[ ! "$METRICS" =~ ^https?:// ]]; then
 	METRICS="http://$METRICS"
 fi
 
-command -v curl >/dev/null || { echo "需要 curl" >&2; exit 1; }
+command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 
-# 从 metrics 里取一个指标的总和（每通道一个样本时用来算总量）。
+# Sum a metric from the metrics endpoint (for totals when there is one sample per channel).
 metric_sum() {
 	local name="$1"
 	curl -s --max-time 10 "$METRICS/metrics" 2>/dev/null \
@@ -42,7 +42,7 @@ metric_sum() {
 		| awk '{s+=$NF} END {if (NR==0) print "-"; else printf "%d", s}'
 }
 
-# 从 metrics 里取一个指标的中位数（多通道时比单值更有代表性）。
+# Median of a metric from the metrics endpoint (more representative than one value with many channels).
 metric() {
 	local name="$1"
 	local fmt="${2:-%.2f}"
@@ -53,22 +53,22 @@ metric() {
 		| awk -v fmt="$fmt" '{v[NR]=$1} END {if (NR==0) print "-"; else printf fmt, v[int((NR+1)/2)]}'
 }
 
-echo "目标      : $URL"
+echo "Target    : $URL"
 echo "metrics   : $METRICS"
-echo "并发连接  : $CONCURRENCY"
+echo "Conns     : $CONCURRENCY"
 echo
 
-# 热身一次：确认隧道是通的，也把 TCP 慢启动过去。用 HEAD：不下载正文，
-# 否则在慢链路上光热身就要几十秒。
+# Warm up once: confirm the tunnel works and get past TCP slow start. HEAD avoids downloading
+# the body; otherwise the warm-up alone takes tens of seconds on a slow link.
 if ! curl -s -I -o /dev/null --max-time 60 "$URL"; then
-	echo "热身请求失败：隧道可能没通。先看 mptp client 的日志。" >&2
+	echo "Warm-up request failed: the tunnel may be down. Check the mptp client log first." >&2
 	exit 1
 fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# 下载期间持续采样指标：等下载结束再采，通道上的流早就结束了，看不出分布。
+# Keep sampling metrics during the download: afterwards the channel streams are long gone and the distribution is invisible.
 ( for _ in $(seq 1 400); do
 	curl -s --max-time 5 "$METRICS/metrics" 2>/dev/null | grep -E '^mptp_(channel_streams|channels_healthy)' >>"$tmp/samples" || true
 	sleep 0.25
@@ -81,7 +81,7 @@ for i in $(seq 1 "$CONCURRENCY"); do
 	curl -s -o "$tmp/body.$i" --max-time 900 "$URL" &
 	curl_pids+=($!)
 done
-# 只等这几个 curl：不带参数的 wait 会把采样器也算进去，白等它跑完。
+# Wait only for these curls: a bare wait would also wait for the sampler and stall until it finishes.
 for p in "${curl_pids[@]}"; do
 	wait "$p"
 done
@@ -92,27 +92,27 @@ bytes=$(cat "$tmp"/body.* 2>/dev/null | wc -c)
 elapsed=$(echo "$end - $start" | bc)
 mbps=$(echo "scale=1; $bytes * 8 / 1000000 / $elapsed" | bc)
 
-echo "── 实测 ──────────────────────────────────────────"
-printf "下载      : %.1f MiB\n" "$(echo "scale=1; $bytes / 1048576" | bc)"
-printf "耗时      : %.2f s\n" "$elapsed"
-printf "总吞吐    : %.1f Mbps\n" "$mbps"
+echo "── Measured ──────────────────────────────────────────"
+printf "Download  : %.1f MiB\n" "$(echo "scale=1; $bytes / 1048576" | bc)"
+printf "Elapsed   : %.2f s\n" "$elapsed"
+printf "Throughput: %.1f Mbps\n" "$mbps"
 if [[ "$CONCURRENCY" -gt 1 ]]; then
-	printf "单条连接  : %.1f Mbps\n" "$(echo "scale=1; $mbps / $CONCURRENCY" | bc)"
+	printf "Per conn  : %.1f Mbps\n" "$(echo "scale=1; $mbps / $CONCURRENCY" | bc)"
 fi
 echo
-echo "── 通道状态（中继侧）───────────────────────────────"
-printf "健康通道  : %s\n" "$(metric 'mptp_channels_healthy' '%d')"
-printf "已接通道  : %s\n" "$(metric 'mptp_channel_accepted_total' '%d')"
-printf "通道 RTT  : %s ms\n" "$(metric 'mptp_channel_rtt_ms')"
-printf "通道速率  : %s Mbps\n" "$(metric 'mptp_channel_rate_mbps')"
-printf "条带宽度  : %s\n" "$(metric 'mptp_stripe_width' '%d')"
-printf "丢弃慢通道: %s\n" "$(metric 'mptp_channel_slow_dropped_total' '%d')"
-printf "在跑的流  : %s（每通道 %s）\n" "$(metric_sum 'mptp_channel_streams')" "$(metric 'mptp_channel_streams' '%d')"
-printf "业务连接数: %s\n" "$(metric 'mptp_user_conns_total' '%d')"
+echo "── Channel status (relay side) ───────────────────────────────"
+printf "Healthy   : %s\n" "$(metric 'mptp_channels_healthy' '%d')"
+printf "Accepted  : %s\n" "$(metric 'mptp_channel_accepted_total' '%d')"
+printf "Chan RTT  : %s ms\n" "$(metric 'mptp_channel_rtt_ms')"
+printf "Chan rate : %s Mbps\n" "$(metric 'mptp_channel_rate_mbps')"
+printf "Stripe    : %s\n" "$(metric 'mptp_stripe_width' '%d')"
+printf "Slow drop : %s\n" "$(metric 'mptp_channel_slow_dropped_total' '%d')"
+printf "Streams   : %s (per channel %s)\n" "$(metric_sum 'mptp_channel_streams')" "$(metric 'mptp_channel_streams' '%d')"
+printf "User conns: %s\n" "$(metric 'mptp_user_conns_total' '%d')"
 if [[ -s "$tmp/samples" ]]; then
-	# 每通道流数的分布：这是判断「连接有没有摊到不同通道」的直接证据。
-	# 一次采样是一组（每通道一行），以 healthy 行结尾，所以按 healthy 分组。
-	printf "下载期间  : %s\n" "$(awk '
+	# Streams-per-channel distribution: direct evidence of whether connections are spread across channels.
+	# One sample is a group (one line per channel) ending with a healthy line, so group by healthy.
+	printf "During dl : %s\n" "$(awk '
 		/^mptp_channel_streams/ {
 			match($0, /id="[0-9]+"/)
 			id = substr($0, RSTART + 4, RLENGTH - 5)
@@ -131,9 +131,9 @@ if [[ -s "$tmp/samples" ]]; then
 			delete s
 			next
 		}
-		END { printf "通道上的流最多 %d 条，摊在最多 %d 条通道上", maxSum + 0, maxBusy + 0 }
+		END { printf "at most %d streams on channels, spread over at most %d channels", maxSum + 0, maxBusy + 0 }
 	' "$tmp/samples")"
-	printf "原始样本  : %s\n" "$(head -3 "$tmp/samples" | tr '\n' ' ')"
+	printf "Raw sample: %s\n" "$(head -3 "$tmp/samples" | tr '\n' ' ')"
 fi
 echo
-echo "对照：frp 在同样线路上实测 2.5-3 Mbps；mptp 单流 60 Mbps、4 并发 76 Mbps。"
+echo "Reference: frp measured 2.5-3 Mbps on the same link; mptp does 60 Mbps single-flow and 76 Mbps with 4 concurrent."

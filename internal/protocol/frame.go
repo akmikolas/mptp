@@ -21,22 +21,26 @@ import (
 const (
 	Magic = "MPTP"
 
-	// Version 2 起 HELLO 帧携带客户端身份（client id）。
+	// Since Version 2 the HELLO frame carries the client identity (client
+	// id).
 	//
-	// v1 的 HELLO 只有 nonce||hmac，relay 无法区分通道属于哪个 bridge，
-	// 因此一个 relay 只能服务一个客户端。多客户端必须按 client id 分池，
-	// 否则 OPEN <proxy> 可能被发到另一台机器的通道上。
+	// v1's HELLO only had nonce||hmac, so the relay could not tell which
+	// bridge a channel belonged to, and one relay could only serve one
+	// client. Multiple clients require per-client-id pools; otherwise
+	// OPEN <proxy> may be sent to a channel of another machine.
 	//
-	// 版本号不同会在 ReadFrame 里直接报 ErrBadVersion，两端必须一起升级。
+	// A different version number is reported directly as ErrBadVersion by
+	// ReadFrame, so both ends must be upgraded together.
 	Version = 2
 
 	headerLen  = 10
 	MaxPayload = 1 << 20 // 1 MiB
 
-	// MaxClientIDLen 是客户端身份的最大长度。
+	// MaxClientIDLen is the maximum length of a client identity.
 	//
-	// 它只是个标签，用来把通道分组到不同的池子里，不参与任何加密决策，
-	// 所以 64 字节足够宽松。
+	// It is only a label used to group channels into separate pools and
+	// takes no part in any cryptographic decision, so 64 bytes is
+	// comfortably generous.
 	MaxClientIDLen = 64
 
 	// ProbeChunkSize is the fixed payload size of each PROBE_ACK frame. The
@@ -174,8 +178,8 @@ func ReadFrame(r io.Reader) (typ byte, payload []byte, err error) {
 //
 //	payload = clientIDLen(2, LE) || clientID || nonce || hmac
 //
-// HMAC 覆盖 clientIDLen || clientID || nonce，所以客户端身份不能被中间人
-// 改写成另一个池子。
+// The HMAC covers clientIDLen || clientID || nonce, so a man in the middle
+// cannot rewrite the client identity into another pool.
 func BuildHello(token, clientID string, nonce []byte) []byte {
 	mac := hmac.New(sha256.New, []byte(token))
 	idLen := []byte{byte(len(clientID) & 0xff), byte(len(clientID) >> 8)}
@@ -193,7 +197,7 @@ func BuildHello(token, clientID string, nonce []byte) []byte {
 
 // VerifyHello checks a hello payload and returns the client id and nonce.
 func VerifyHello(token string, payload []byte) (clientID string, nonce []byte, ok bool) {
-	// 至少要放得下 idLen(2) + hmac(32)。
+	// It must at least hold idLen(2) + hmac(32).
 	if len(payload) < 2+sha256.Size {
 		return "", nil, false
 	}

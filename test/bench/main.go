@@ -61,16 +61,16 @@ func main() {
 	flag.Parse()
 
 	scenarios := []scenario{
-		{name: "单连接（frp 式，无传输）", pool: 1, stripe: 1},
-		{name: "单连接 + 内置 REALITY 传输", pool: 1, stripe: 1, transport: true},
-		{name: "多通道 + 内置传输（不条带）", pool: *poolSize, stripe: 1, transport: true},
-		{name: "条带化 + 内置传输", pool: *poolSize, stripe: *poolSize, transport: true},
-		{name: "多通道 + 内置传输（8 条并发业务连接）", pool: *poolSize, stripe: 1, transport: true, concurrent: *poolSize},
+		{name: "single connection (frp style, no transport)", pool: 1, stripe: 1},
+		{name: "single connection + embedded REALITY transport", pool: 1, stripe: 1, transport: true},
+		{name: "many channels + embedded transport (no striping)", pool: *poolSize, stripe: 1, transport: true},
+		{name: "striping + embedded transport", pool: *poolSize, stripe: *poolSize, transport: true},
+		{name: "many channels + embedded transport (8 concurrent)", pool: *poolSize, stripe: 1, transport: true, concurrent: *poolSize},
 	}
 
-	fmt.Printf("每连接限速 %.1f Mbps，载荷 %d MB，通道池 %d\n\n",
+	fmt.Printf("per-connection limit %.1f Mbps, payload %d MB, channel pool %d\n\n",
 		*throttleMbps, *payloadMB, *poolSize)
-	fmt.Printf("%-32s %10s %12s %10s\n", "场景", "吞吐 Mbps", "通道 RTT", "建连 s")
+	fmt.Printf("%-32s %10s %12s %10s\n", "scenario", "throughput", "channel RTT", "setup s")
 	fmt.Println(strings.Repeat("-", 68))
 
 	for _, sc := range scenarios {

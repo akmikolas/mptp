@@ -47,7 +47,8 @@ func main() {
 	bytesPerSec := int64(*mbps * 1e6 / 8)
 	var conns atomic.Int64
 
-	// 每条连接搬了多少字节。连接还开着的时候就要看得见，所以定期打印快照。
+	// How many bytes each connection has moved. It has to be visible while
+	// the connection is still open, so a snapshot is printed periodically.
 	live := &sync.Map{}
 	go func() {
 		for {
@@ -114,8 +115,8 @@ func main() {
 				}
 			}()
 			wg.Wait()
-			// 每条连接搬了多少字节：这是判断「数据到底摊到了几条连接上」
-			// 的直接证据。
+			// How many bytes each connection moved: direct evidence of how
+			// many connections the data was actually spread over.
 			fmt.Printf("CONN up=%d down=%d\n", atomic.LoadInt64(&upBytes), atomic.LoadInt64(&downBytes))
 		}()
 	}

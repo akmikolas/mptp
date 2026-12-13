@@ -9,10 +9,8 @@ conf/*.local.toml
 test/bench/bench
 test/bench/throttle/throttle
 
-# 含真实 IP / 域名 / token 的方案文档：只进私有知识库，不进仓库
-docs/LATENCY-HK.md
-docs/OPTIMIZE-MPTP.md
-docs/SINGLE-BINARY.md
+# Local working material: private notes, measurements and infrastructure details.
+# Never committed. See THIRD-PARTY-NOTICES.md and LICENSE for what IS public.
+private/
 .work/
-docs/DEPLOY-HAPROXY.md
-docs/FACTS.md
+.measure.sh

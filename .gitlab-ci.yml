@@ -1,23 +1,23 @@
-# mptp 的 GitLab CI 流水线。
+# GitLab CI pipeline for mptp.
 #
 # stages:
-#   - test     手动触发的构建 + 测试（保留原有行为：家宽 runner 上 Go 镜像不一定有缓存）
-#   - release  正式发布：多架构二进制 + checksum + GitLab Release
+#   - test     manually triggered build + test (preserves existing behavior: the Go image on the residential-ISP runner may not be cached)
+#   - release  official release: multi-arch binaries + checksum + GitLab Release
 #
-# 发布凭据：GITLAB_TOKEN 从 CI/CD 变量拿（Settings > CI/CD > Variables，
-# 勾选 Masked，作用域至少要覆盖 tag 流水线）。yml 里不写死任何 token。
+# Release credentials: GITLAB_TOKEN comes from a CI/CD variable (Settings > CI/CD > Variables,
+# Masked enabled, scoped to cover at least tag pipelines). No token is hardcoded in this yml.
 
 stages:
   - test
   - release
 
 variables:
-  # GoReleaser 版本固定，CI 里校验 sha256 后再用，避免上游发新版导致构建不可复现。
+  # GoReleaser version pinned and sha256-verified in CI so an upstream release cannot make builds non-reproducible.
   GORELEASER_VERSION: "v2.5.1"
-  # goreleaser_Linux_x86_64.tar.gz 的 sha256，来源：
+  # sha256 of goreleaser_Linux_x86_64.tar.gz, source:
   # https://github.com/goreleaser/goreleaser/releases/download/v2.5.1/checksums.txt
   GORELEASER_SHA256: "dfdbde64f57a7667bdcf5906c5df8ceaf19fb3175c1b352534ed22ca78b7a4c7"
-  # goreleaser_Linux_arm64.tar.gz 的 sha256，同上来源。
+  # sha256 of goreleaser_Linux_arm64.tar.gz, same source.
   GORELEASER_SHA256_ARM64: "f322203467acdc3fa1e56c77a34fb9b8f838c1742d14b5b0e283adf3261004fc"
 
 build-and-test:
@@ -29,19 +29,19 @@ build-and-test:
     - make build
   when: manual
 
-# 注意 job 名字故意不叫 release：
-# GitLab 里叫 release 的 job 会自动启用 release: 关键字，流水线结束时自己再创建
-# 一个同名 GitLab Release；那会和 GoReleaser 创建的 Release 撞车。
-# 这里让 GoReleaser 独家负责创建 Release，GitLab 侧只作为 CI 跑。
+# Note: the job name is intentionally not "release":
+# in GitLab a job named release auto-enables the release: keyword and creates its own GitLab
+# Release at pipeline end; that would collide with the Release GoReleaser creates.
+# Here GoReleaser is the sole Release creator; GitLab just runs CI.
 goreleaser-release:
   stage: release
   image: golang:1.26
-  # goreleaser 靠 git tag 推导版本号、靠提交记录生成 changelog，
-  # 所以要完整的历史（默认的浅克隆会看不到 tag）。
+  # goreleaser derives the version from git tags and the changelog from commit history,
+  # so it needs full history (the default shallow clone cannot see tags).
   variables:
     GIT_DEPTH: "0"
   before_script:
-    # golang 镜像自带 curl；万一没有再装（别让 apt 失败把整个 job 带崩）。
+    # the golang image ships curl; install it only if missing (don't let an apt failure kill the job).
     - command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*)
     - GORELEASER_INSTALL_DIR=/usr/local/bin sh ./scripts/install-goreleaser.sh
     - goreleaser check
@@ -50,22 +50,22 @@ goreleaser-release:
     - go test ./...
     - |
       if [ -n "${CI_COMMIT_TAG:-}" ]; then
-        # 打 tag 触发的正式发布。
+        # Official release triggered by a tag push.
         if [ -z "${GITLAB_TOKEN:-}" ]; then
-          echo "缺少 GITLAB_TOKEN，无法创建 GitLab Release" >&2
+          echo "GITLAB_TOKEN is missing; cannot create a GitLab Release" >&2
           exit 1
         fi
         goreleaser release --clean
       else
-        # 手动在分支上触发时没有 tag，goreleaser 推不出版本号，
-        # 这时退化成 snapshot 预演：只出产物，不上传、不发 Release。
-        echo "当前流水线不是 tag 流水线，改用 --snapshot 预演"
+        # Manual branch runs have no tag, so goreleaser cannot derive a version;
+        # fall back to a snapshot dry run: build artifacts only, no upload, no Release.
+        echo "This pipeline is not a tag pipeline; using --snapshot dry run instead"
         goreleaser release --snapshot --clean
       fi
   rules:
-    # 打 vX.Y.Z 形式的 tag 自动发布。
+    # Auto-release on tags of the form vX.Y.Z.
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
-    # 也可以手动触发（此时走 snapshot 分支，只做一次全架构构建演练）。
+    # Can also be triggered manually (takes the snapshot branch for a full-arch build rehearsal).
     - when: manual
       allow_failure: true
   artifacts:

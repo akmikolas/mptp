@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# 443 切换前自检：nginx stream 接管 443 之前，先确认该确认的东西。
+# Pre-cutover self-check for 443: before nginx stream takes over 443, confirm what must be confirmed.
 #
-# 最要紧的一条：**SNI 分流表不能漏站点**。
-# 表里没有的域名不会被拒绝，而是静默落到 default，
-# 表现是"那个网站打不开了"，而不是一条报错。切换时没有报错可看，
-# 所以只能在切换之前把清单对齐。
+# The most important rule: **the SNI routing table must not miss any site**.
+# Domains absent from the table are not rejected; they silently fall through to default,
+# which looks like "that website does not open" rather than an error. There is no error to watch at cutover,
+# so the lists can only be reconciled before the switch.
 #
-# 用法：
+# Usage:
 #   scripts/preflight-443-cutover.sh
 #
-# 环境变量（都有默认值，按实际环境覆盖）：
+# Environment variables (all have defaults; override for the actual environment):
 #   HAPROXY_CFG     /etc/haproxy/haproxy.cfg
 #   NGINX_CONF_DIR  /usr/local/nginx/conf
-#   STREAM_CONF     <conf dir>/stream/stream.conf       现在跑着的分流表
-#   PROPOSED_CONF   <conf dir>/stream/stream-443.conf   切换后要用的分流表
-#   MTPT_LISTEN     127.0.0.1:7003                     mptp 传输监听
-#   MTPT_SNI        mptp.example.com           mptp 用的 SNI
-#   MTPT_CERT       <证书路径>                          mptp 传输的证书
-#   MTPT_KEY        <私钥路径>                          mptp 传输的私钥
+#   STREAM_CONF     <conf dir>/stream/stream.conf       the routing table currently running
+#   PROPOSED_CONF   <conf dir>/stream/stream-443.conf   the routing table to use after cutover
+#   MTPT_LISTEN     127.0.0.1:7003                     mptp transport listener
+#   MTPT_SNI        mptp.example.com           SNI used by mptp
+#   MTPT_CERT       <certificate path>                          certificate for the mptp transport
+#   MTPT_KEY        <private key path>                          private key for the mptp transport
 #
-# 退出码 0 = 全过；1 = 有必须先修的问题。
+# Exit code 0 = all pass; 1 = issues that must be fixed first.
 
 set -uo pipefail
 
@@ -38,21 +38,21 @@ bad()  { printf '  ✗ %s\n' "$*" >&2; fail=1; }
 warn() { printf '  ! %s\n' "$*" >&2; }
 head2() { printf '\n== %s ==\n' "$*"; }
 
-# 数一数列表里有多少行（空的算 0 行）。
+# Count how many non-empty lines the list has (empty counts as 0).
 count_lines() {
     local n
     n=$(printf '%s\n' "$@" 2>/dev/null | grep -c . 2>/dev/null) || n=0
     printf '%s' "${n:-0}"
 }
 
-# 把 map $ssl_preread_server_name 那个块原样吐出来。
+# Print the map $ssl_preread_server_name block verbatim.
 map_block() {
     local file=$1
     [ -r "$file" ] || return 0
     sed -n '/^[[:space:]]*map[[:space:]]\+\$ssl_preread_server_name/,/^[[:space:]]*}/p' "$file"
 }
 
-# 分流表里的 SNI（map 的 key）。
+# SNIs in the routing table (map keys).
 map_keys() {
     map_block "$1" \
         | grep -vE '^[[:space:]]*(map|default|})' \
@@ -61,21 +61,21 @@ map_keys() {
         | sort -u
 }
 
-# 分流表里 default 指向的 upstream。
+# Upstream the map default points to.
 map_default() {
     map_block "$1" \
         | awk '{ sub(/#.*$/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); if ($1 == "default") { print $2; exit } }' \
         | tr -d ';'
 }
 
-# 配置里定义过的 upstream 名字。
+# Upstream names defined in the config.
 defined_upstreams() {
     [ -r "$1" ] || return 0
     grep -oE '^[[:space:]]*upstream[[:space:]]+[A-Za-z0-9_-]+' "$1" 2>/dev/null \
         | awk '{ print $2 }' | sort -u
 }
 
-# 分流表里用到的 upstream 名字（不含 default）。
+# Upstream names used by the routing table (excluding default).
 used_upstreams() {
     map_block "$1" \
         | grep -vE '^[[:space:]]*(map|default|})' \
@@ -84,24 +84,24 @@ used_upstreams() {
 }
 
 # ---------------------------------------------------------------------------
-head2 "0. 输入文件"
+head2 "0. Input files"
 
 for f in "$HAPROXY_CFG" "$STREAM_CONF" "$PROPOSED_CONF"; do
     if [ -r "$f" ]; then
         ok "$f"
     else
-        bad "$f 读不到（用环境变量指定实际路径）"
+        bad "$f is unreadable (set the real path via an environment variable)"
     fi
 done
 if [ "$fail" != 0 ]; then
-    printf '\n配置文件不全，后面的检查没有意义，先把路径对上。\n' >&2
+    printf '\nConfig files are incomplete; later checks are meaningless. Fix the paths first.\n' >&2
     exit 1
 fi
 
 # ---------------------------------------------------------------------------
-head2 "1. SNI 分流表完整性"
+head2 "1. SNI routing table completeness"
 
-# 站点域名的权威来源是各站点 nginx vhost 的 server_name。
+# The authoritative source of site domains is server_name in each site nginx vhost.
 nginx_files=$(find "$NGINX_CONF_DIR" -type f -name '*.conf' 2>/dev/null)
 if [ -n "$nginx_files" ]; then
     # shellcheck disable=SC2086
@@ -111,15 +111,15 @@ if [ -n "$nginx_files" ]; then
         | tr ' ' '\n' | grep -v '^$' | tr 'A-Z' 'a-z' | sort -u)
 else
     nginx_sni=""
-    warn "在 $NGINX_CONF_DIR 下没找到 *.conf，站点域名清单可能不完整"
+    warn "no *.conf found under $NGINX_CONF_DIR; the site domain list may be incomplete"
 fi
 
-# haproxy 里显式按 SNI 分流的域名也要算进来。
+# Domains explicitly routed by SNI in haproxy must be included too.
 haproxy_sni=$(grep -oE 'req\.ssl_hello_sni[^;]*' "$HAPROXY_CFG" 2>/dev/null \
     | grep -oE '\-i[[:space:]]+[A-Za-z0-9_.-]+' | awk '{ print tolower($2) }' | sort -u)
 
-# haproxy 有时把 SNI 映射放在单独的 map 文件里（map_dom / map_beg），
-# 那些文件里的域名同样必须出现在 nginx 的分流表里。
+# haproxy sometimes keeps SNI mappings in separate map files (map_dom / map_beg);
+# domains in those files must likewise appear in the nginx routing table.
 map_files=$(grep -oE 'map_(dom|beg|str)\([^)]*\)' "$HAPROXY_CFG" 2>/dev/null \
     | sed -E 's/^map_[a-z]+\(([^)]*)\).*/\1/' | tr ',' ' ' | awk '{print $1}')
 for mf in $map_files; do
@@ -128,28 +128,28 @@ for mf in $map_files; do
             | cat - <(awk '{ print tolower($1) }' "$mf") \
             | grep -E '^[a-z0-9.-]+\.[a-z]{2,}$' | sort -u)
     else
-        warn "haproxy 引用的映射文件 $mf 读不到，里面的 SNI 可能漏查"
+        warn "mapping file $mf referenced by haproxy is unreadable; SNIs in it may be missed"
     fi
 done
 
 current_keys=$(map_keys "$STREAM_CONF")
 proposed_keys=$(map_keys "$PROPOSED_CONF")
 
-printf '  现状分流表（%s）：%s 个 SNI\n' "$STREAM_CONF" "$(count_lines "$current_keys")"
-printf '  拟用分流表（%s）：%s 个 SNI\n' "$PROPOSED_CONF" "$(count_lines "$proposed_keys")"
-printf '  nginx server_name：%s 个域名\n' "$(count_lines "$nginx_sni")"
-printf '  haproxy SNI 分流：%s 个域名\n' "$(count_lines "$haproxy_sni")"
+printf '  current routing table (%s): %s SNIs\n' "$STREAM_CONF" "$(count_lines "$current_keys")"
+printf '  proposed routing table (%s): %s SNIs\n' "$PROPOSED_CONF" "$(count_lines "$proposed_keys")"
+printf '  nginx server_name: %s domains\n' "$(count_lines "$nginx_sni")"
+printf '  haproxy SNI routing: %s domains\n' "$(count_lines "$haproxy_sni")"
 
-# 需要在分流表里出现的域名 = 现状表里的 + nginx vhost 里的 + haproxy 里的。
+# Domains that must appear in the routing table = current table + nginx vhosts + haproxy.
 required=$(printf '%s\n%s\n%s\n' "$current_keys" "$nginx_sni" "$haproxy_sni" \
     | grep -v '^$' | sort -u)
 
 missing=$(comm -23 <(printf '%s\n' "$required") <(printf '%s\n' "$proposed_keys" | grep -v '^$' | sort -u))
 if [ -n "$missing" ]; then
-    # 现状分流表里就没有的域名，是**既有的**不对称，不是这次迁移引入的。
-    # 例如 HK 上 map 写的是 newapi.example.com，
-    # 而 4440 的 vhost 写的是 mewapi.example.com（且 mewapi 没有 DNS）。
-    # 这类要提示但不算失败 —— 迁移时保持原样。
+    # Domains already missing from the current routing table are **pre-existing** asymmetries, not introduced by this migration.
+    # For example, on the relay the map says newapi.example.com,
+    # while the 4440 vhost says mewapi.example.com (and mewapi has no DNS).
+    # These are warnings, not failures -- keep them as-is during migration.
     newly_missing=$(comm -23 \
         <(printf '%s\n' "$missing") \
         <(printf '%s\n' "$current_keys" | grep -v '^$' | sort -u))
@@ -158,168 +158,168 @@ if [ -n "$missing" ]; then
         <(printf '%s\n' "$newly_missing" | grep -v '^$' | sort -u))
 
     if [ -n "$real_missing" ]; then
-        bad "分流表漏了这些域名（现状表里有，拟用表里没有）："
+        bad "routing table is missing these domains (present in the current table, absent from the proposed one):"
         printf '%s\n' "$real_missing" | sed 's/^/      /' >&2
-        warn "它们会静默落到 default，表现为该站点打不开"
+        warn "they silently fall through to default and the site becomes unreachable"
     else
-        ok "拟用分流表保留了现状分流表的全部域名"
+        ok "the proposed routing table retains every domain from the current table"
     fi
 
     if [ -n "$newly_missing" ]; then
-        warn "这些域名在现状分流表里本来就没有（既有的不对称，不是本次引入）："
+        warn "these domains were already absent from the current routing table (pre-existing asymmetry, not introduced here):"
         printf '%s\n' "$newly_missing" | sed 's/^/      /' >&2
-        warn "迁移时保持原样，别顺手改 —— 一改可能把能用的站点弄坏"
+        warn "keep them as-is during migration; changing them could break working sites"
     fi
 else
-    ok "分流表覆盖了现状表、各站点 vhost 与 haproxy 的全部域名"
+    ok "routing table covers every domain from the current table, site vhosts and haproxy"
 fi
 
 # ---------------------------------------------------------------------------
-head2 "2. 两层 map（明文 vs TLS）"
+head2 "2. Two-layer map (plaintext vs TLS)"
 
-# 现在的 haproxy 按 req.ssl_hello_type 分流，不是按 SNI。
-# 换到 nginx 之后必须复刻这两层，否则「TLS 但 SNI 没命中」的流量
-# 会掉到 SSH 去（现在到的是 cpp 站点）。
+# The current haproxy routes by req.ssl_hello_type, not by SNI.
+# After moving to nginx these two layers must be reproduced, otherwise "TLS but no SNI match" traffic
+# falls through to SSH (it currently lands on the cpp site).
 if grep -q 'ssl_preread_protocol' "$PROPOSED_CONF"; then
-    ok "用了 \$ssl_preread_protocol 区分明文与 TLS"
+    ok "\$ssl_preread_protocol distinguishes plaintext from TLS"
 else
-    bad "配置里没有 \$ssl_preread_protocol"
-    warn "只按 SNI 分流的话，明文连接与「TLS 但 SNI 未命中」都会落到同一个 default"
-    warn "haproxy 现在是按 req.ssl_hello_type 分流的，必须复刻这层语义"
+    bad "\$ssl_preread_protocol is not in the config"
+    warn "routing by SNI alone sends plaintext and TLS-with-no-SNI-match to the same default"
+    warn "haproxy currently routes by req.ssl_hello_type; that semantics must be reproduced"
 fi
 
 if grep -qE '^[[:space:]]*"\^?~?\^?TLS' "$PROPOSED_CONF" \
    || grep -qE '"~?\^?TLS' "$PROPOSED_CONF"; then
-    ok "map 里把 TLSv1/TLSv1.1/TLSv1.2/TLSv1.3 都归到 TLS 一侧"
+    ok "the map classifies TLSv1/TLSv1.1/TLSv1.2/TLSv1.3 on the TLS side"
 else
-    bad "找不到把 TLSv* 归类的 map 条目"
+    bad "no map entry classifying TLSv* found"
 fi
 
 # ---------------------------------------------------------------------------
-head2 "3. default 指向"
+head2 "3. default target"
 
 default_target=$(map_default "$PROPOSED_CONF" | tr -d ' ')
 if [ -z "$default_target" ]; then
-    bad "拟用配置里 map 没有 default 行"
+    bad "the map in the proposed config has no default line"
 else
-    ok "SNI map 的 default → $default_target"
-    warn "这个 default 只对 TLS 生效（明文走 frps_ssh）"
-    warn "它应当与现状分流表的 default 一致，否则「TLS 但 SNI 没命中」的行为会变"
+    ok "SNI map default -> $default_target"
+    warn "this default only applies to TLS (plaintext goes to frps_ssh)"
+    warn "it should match the default in the current routing table, otherwise TLS-with-no-SNI-match behavior changes"
 fi
 
 current_default=$(map_default "$STREAM_CONF" | tr -d ' ')
 if [ -n "$current_default" ] && [ -n "$default_target" ] \
    && [ "$current_default" != "$default_target" ]; then
-    bad "default 从 $current_default 变成了 $default_target"
-    warn "TLS 但 SNI 没命中的流量会改道，属于行为变更，需要确认是有意的"
+    bad "default changed from $current_default to $default_target"
+    warn "TLS-with-no-SNI-match traffic is rerouted; this is a behavior change and must be intentional"
 else
-    ok "default 与现状一致"
+    ok "default matches the current one"
 fi
 
 defined=$(defined_upstreams "$PROPOSED_CONF")
 if [ -n "$default_target" ] && ! printf '%s\n' "$defined" | grep -qx "$default_target"; then
-    bad "default 指向的 upstream $default_target 在配置里没有定义"
+    bad "upstream $default_target pointed to by default is not defined in the config"
 else
-    ok "default 指向的 upstream 有定义"
+    ok "the upstream pointed to by default is defined"
 fi
 
 used=$(used_upstreams "$PROPOSED_CONF")
 for u in $used; do
     if ! printf '%s\n' "$defined" | grep -qx "$u"; then
-        bad "分流表用到 upstream $u，但配置里没有定义它（nginx -t 会报错）"
+        bad "routing table uses upstream $u but the config does not define it (nginx -t will fail)"
     fi
 done
-[ "$fail" = 0 ] && ok "分流表里用到的 upstream 都有定义"
+[ "$fail" = 0 ] && ok "every upstream used by the routing table is defined"
 
-# frps_ssh 是明文分支要用的。
+# frps_ssh is needed by the plaintext branch.
 if grep -qE '^[[:space:]]*upstream[[:space:]]+frps_ssh' "$PROPOSED_CONF"; then
-    ok "定义了 upstream frps_ssh（明文 → frps）"
+    ok "upstream frps_ssh is defined (plaintext -> frps)"
     if grep -A3 '^[[:space:]]*upstream[[:space:]]\+frps_ssh' "$PROPOSED_CONF" \
        | grep -q '127.0.0.1:18006'; then
-        ok "frps_ssh 指向 127.0.0.1:18006（frps 的 dsh-go SSH 隧道）"
+        ok "frps_ssh points to 127.0.0.1:18006 (frps dsh-go SSH tunnel)"
     else
-        warn "frps_ssh 的后端不是 127.0.0.1:18006，确认一下"
+        warn "frps_ssh backend is not 127.0.0.1:18006; please confirm"
     fi
 else
-    bad "配置里没有 upstream frps_ssh，明文 SSH 会没有去处"
+    bad "no upstream frps_ssh in the config; plaintext SSH would have nowhere to go"
 fi
 
 # ---------------------------------------------------------------------------
-head2 "4. mptp 的 SNI"
+head2 "4. mptp SNI"
 
 mptp_sni_lc=$(printf '%s' "$MTPT_SNI" | tr 'A-Z' 'a-z')
 if printf '%s\n' "$proposed_keys" | grep -qx "$mptp_sni_lc"; then
-    ok "$MTPT_SNI 在分流表里"
+    ok "$MTPT_SNI is in the routing table"
 else
-    bad "$MTPT_SNI 不在分流表里，桥侧会连不上"
+    bad "$MTPT_SNI is not in the routing table; the bridge cannot connect"
 fi
 
 # ---------------------------------------------------------------------------
-head2 "5. 443 现在的归属"
+head2 "5. Current owner of 443"
 
 if command -v ss >/dev/null 2>&1; then
     owner=$(ss -ltnp 2>/dev/null | awk '$4 ~ /:443$/ {print $6}' | head -1)
     if [ -n "$owner" ]; then
-        printf '  443 现在由 %s 持有\n' "$owner"
+        printf '  443 is currently held by %s\n' "$owner"
         case "$owner" in
-            *haproxy*) warn "切换前 443 归 haproxy，nginx 现在还不能绑 443" ;;
-            *nginx*)  ok  "443 已经归 nginx" ;;
-            *)        warn "443 的持有者不是 haproxy 也不是 nginx，切换前先确认清楚" ;;
+            *haproxy*) warn "before cutover 443 belongs to haproxy; nginx cannot bind 443 yet" ;;
+            *nginx*)  ok  "443 already belongs to nginx" ;;
+            *)        warn "443 is owned by neither haproxy nor nginx; confirm before cutover" ;;
         esac
     else
-        warn "没查到谁在 listen 443（需要 root 才能看到进程名）"
+        warn "could not determine who listens on 443 (root is required to see process names)"
     fi
 else
-    warn "没有 ss 命令，跳过 443 归属检查"
+    warn "ss is not available; skipping the 443 ownership check"
 fi
 
 # ---------------------------------------------------------------------------
-head2 "6. mptp 传输监听"
+head2 "6. mptp transport listener"
 
 port=${MTPT_LISTEN##*:}
 if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}\$"; then
-    ok "$MTPT_LISTEN 在监听"
+    ok "$MTPT_LISTEN is listening"
 else
-    bad "$MTPT_LISTEN 没有在监听（mptp 没起来？[transport].listen 写错了？）"
+    bad "$MTPT_LISTEN is not listening (mptp not running? wrong [transport].listen?)"
 fi
 
 # ---------------------------------------------------------------------------
-head2 "7. mptp 证书"
+head2 "7. mptp certificate"
 
 if [ -r "$MTPT_CERT" ]; then
-    ok "$MTPT_CERT 存在"
+    ok "$MTPT_CERT exists"
     if [ -n "${MTPT_KEY:-}" ] && [ ! -r "$MTPT_KEY" ]; then
-        bad "$MTPT_KEY 读不到（[transport].key_file 指向它）"
+        bad "$MTPT_KEY is unreadable ([transport].key_file points to it)"
     fi
     if command -v openssl >/dev/null 2>&1; then
         if openssl x509 -in "$MTPT_CERT" -noout -checkend 604800 >/dev/null 2>&1; then
-            ok "证书至少还有 7 天有效期"
+            ok "certificate is valid for at least 7 more days"
         else
-            bad "证书 7 天内到期，或证书链有问题"
+            bad "certificate expires within 7 days, or the chain is broken"
             openssl x509 -in "$MTPT_CERT" -noout -dates 2>/dev/null | sed 's/^/      /' >&2
         fi
-        # -checkhost 会正确处理通配符 SAN（HK 上是 *.example.com），
-        # 自己比对字符串会误报。
+        # -checkhost handles wildcard SANs correctly (*.example.com on the relay),
+        # comparing strings manually gives false positives.
         if openssl x509 -in "$MTPT_CERT" -noout -checkhost "$MTPT_SNI" >/dev/null 2>&1; then
-            ok "证书覆盖 $MTPT_SNI"
+            ok "certificate covers $MTPT_SNI"
         else
-            bad "证书不覆盖 $MTPT_SNI，桥侧会验不过"
+            bad "certificate does not cover $MTPT_SNI; the bridge will reject it"
             openssl x509 -in "$MTPT_CERT" -noout -ext subjectAltName 2>/dev/null \
                 | sed 's/^/      /' >&2
-            warn "证书验不过就会被家宽的 DPI 限到 3 Mbps"
+            warn "if the certificate fails validation, residential-ISP DPI throttles it to 3 Mbps"
         fi
     else
-        warn "没有 openssl，跳过证书检查"
+        warn "openssl is not available; skipping certificate checks"
     fi
 else
-    bad "$MTPT_CERT 读不到（mptp 用 [transport].certificate_file 指向它）"
+    bad "$MTPT_CERT is unreadable (mptp references it via [transport].certificate_file)"
 fi
 
 # ---------------------------------------------------------------------------
 printf '\n'
 if [ "$fail" = 0 ]; then
-    printf '自检通过，可以进入切换步骤（见 docs/DEPLOY-HAPROXY.md）。\n'
+    printf 'Self-check passed; proceed with the cutover (see docs/DEPLOY-HAPROXY.md).\n'
     exit 0
 fi
-printf '自检未通过：上面标 ✗ 的必须先修好再切换。\n' >&2
+printf 'Self-check failed: fix everything marked ✗ above before cutting over.\n' >&2
 exit 1

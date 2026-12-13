@@ -1,160 +1,176 @@
-# mptp 发布流程
+# mptp release process
 
-本文说明 mptp 怎么打 tag、CI 怎么发版、产物长什么样，以及出问题时怎么回滚。
-发布目标是：改完选路/探测逻辑 → 打一个 tag → 流水线自动产出多架构二进制并挂到
-GitLab Release 上。
+This document explains how mptp tags releases, how CI publishes them, what the
+artifacts look like, and how to roll back when something goes wrong.
+The release goal: change the channel selection / probe logic → create a tag →
+the pipeline automatically produces multi-architecture binaries and attaches
+them to a GitLab Release.
 
 ---
 
-## 1. 版本号规则
+## 1. Version number rules
 
-| 场景 | 版本号来源 | 结果示例 |
+| Scenario | Version source | Example result |
 | --- | --- | --- |
-| 正式发布 | git tag | `v0.3.0` → 二进制里是 `0.3.0` |
-| 本地 `make build` | `git describe --tags --always --dirty` | `0.3.0` / `1e24bc2` / `1e24bc2-dirty` |
-| 非 git 仓库 / 无 tag | `internal/version/version.go` 里的常量 | `0.2.0` |
-| 本地预演（snapshot） | tag 版本号 + `-snapshot` | `0.3.0-snapshot` |
+| Official release | git tag | `v0.3.0` → the binary reports `0.3.0` |
+| Local `make build` | `git describe --tags --always --dirty` | `0.3.0` / `1e24bc2` / `1e24bc2-dirty` |
+| Not a git repository / no tags | the constant in `internal/version/version.go` | `0.2.0` |
+| Local dry run (snapshot) | tag version + `-snapshot` | `0.3.0-snapshot` |
 
-规则细节：
+Rule details:
 
-- **tag 命名**：`vMAJOR.MINOR.PATCH`，例如 `v0.3.0`；带预发布后缀的（`v0.3.0-rc1`）
-  会被 GoReleaser 自动标记成 GitLab 的预发布（Pre-release）。
-- **注入位置**：版本常量在 `internal/version` 包里，链接期用 `-X` 覆盖：
+- **Tag naming**: `vMAJOR.MINOR.PATCH`, e.g. `v0.3.0`; tags with a pre-release
+  suffix (`v0.3.0-rc1`) are automatically marked as a GitLab Pre-release by
+  GoReleaser.
+- **Injection point**: the version constant lives in the `internal/version`
+  package and is overridden at link time with `-X`:
   ```
-  -X 'github.com/akmikolas/mptp/internal/version.Version=<版本号>'
+  -X 'github.com/akmikolas/mptp/internal/version.Version=<version>'
   ```
-  注意是 `模块路径/包路径.变量名`，**不是** `main.version`（mptp 是 `package main`
-  在 `cmd/mptp` 下，但版本常量不在 main 包里）。
-- **`internal/version.Version` 必须是 `var`，不能是 `const`**：`const` 会被编译器
-  直接内联，链接期改不掉。源码里的 `0.2.0` 只是「没注入时的兜底值」。
-- **GoReleaser 与 make 的版本号一致**：两者都会去掉 tag 的 `v` 前缀，所以
-  `v0.3.0` 这个 tag 在两边都是 `0.3.0`。
-- **改版本时不用改 `internal/version/version.go`**：发布用的版本号来自 tag，
-  那个常量只在没打 tag 时兜底。
+  Note that this is `module path/package path.variable name`, **not**
+  `main.version` (mptp is `package main` under `cmd/mptp`, but the version
+  constant is not in the main package).
+- **`internal/version.Version` must be a `var`, not a `const`**: a `const` is
+  inlined by the compiler and cannot be changed at link time. The `0.2.0` in
+  the source is only the fallback value used when nothing is injected.
+- **GoReleaser and make agree on the version**: both strip the `v` prefix from
+  the tag, so the tag `v0.3.0` is `0.3.0` on both sides.
+- **Changing the version does not mean editing `internal/version/version.go`**:
+  the release version comes from the tag; that constant is only the fallback
+  when no tag exists.
 
 ---
 
-## 2. 打 tag（正式发布）
+## 2. Tagging (official release)
 
 ```bash
-# 1. 确认在最新代码上，且工作区干净（goreleaser 会拒绝脏工作区）
+# 1. Make sure you are on the latest code and the working tree is clean
+#    (goreleaser refuses a dirty working tree)
 git checkout main
 git pull --ff-only
 git status
 
-# 2. 打 tag（带说明，方便 changelog 回溯）
+# 2. Create the tag (annotated, so the changelog can trace it)
 git tag -a v0.3.0 -m "release v0.3.0"
 
-# 3. 推 tag（推送 tag 才会触发流水线）
+# 3. Push the tag (pushing the tag is what triggers the pipeline)
 git push origin v0.3.0
 ```
 
-推完 tag 之后，GitLab 会自动跑 `goreleaser-release` 这个 job：
+After the tag is pushed, GitLab automatically runs the `goreleaser-release` job:
 
 ```
 CI/CD > Pipelines > v0.3.0
 ```
 
-job 依次做四件事：
+The job does four things in order:
 
 1. `go vet ./...`
 2. `go test ./...`
-3. `goreleaser check`（校验 `.goreleaser.yaml` 合法）
-4. `goreleaser release --clean`（构建 + 打包 + 上传 + 创建 GitLab Release）
+3. `goreleaser check` (validates that `.goreleaser.yaml` is legal)
+4. `goreleaser release --clean` (build + package + upload + create the GitLab Release)
 
-> 发版的 commit / tag 推送由 Lead 统一执行，CI 侧不需要任何人手工操作。
+> The release commit / tag push is handled by the Lead; nobody needs to do
+> anything by hand on the CI side.
 
-### CI 里需要配置的变量
+### Variables to configure in CI
 
-`Settings > CI/CD > Variables` 里加一个：
+Add one under `Settings > CI/CD > Variables`:
 
-| 变量 | 类型 | 说明 |
+| Variable | Type | Description |
 | --- | --- | --- |
-| `GITLAB_TOKEN` | 隐藏（Masked） | Project/Group Access Token，scope 至少要有 `api` |
+| `GITLAB_TOKEN` | Masked | Project/Group Access Token, with at least the `api` scope |
 
-没有这个变量，带 tag 的流水线会直接失败（脚本里会明确报「缺少 GITLAB_TOKEN」）。
+Without this variable, a pipeline with a tag fails immediately (the script
+explicitly reports "GITLAB_TOKEN is missing").
 
 ---
 
-## 3. CI 触发规则
+## 3. CI trigger rules
 
-`.gitlab-ci.yml` 里有两个 job：
+`.gitlab-ci.yml` contains two jobs:
 
-| job | stage | 触发方式 | 说明 |
+| job | stage | trigger | description |
 | --- | --- | --- | --- |
-| `build-and-test` | `test` | 手动 | 保留原有行为：`go vet` + `go test` + `make build` |
-| `goreleaser-release` | `release` | 打 `vX.Y.Z` tag 自动触发；也可以手动触发 | 正式发布 |
+| `build-and-test` | `test` | manual | Keeps the original behavior: `go vet` + `go test` + `make build` |
+| `goreleaser-release` | `release` | automatically on a `vX.Y.Z` tag; can also be triggered manually | official release |
 
-手动触发：`CI/CD > Pipelines > Run pipeline`，选分支或 tag：
+Manual trigger: `CI/CD > Pipelines > Run pipeline`, then select a branch or tag:
 
-- 选 **tag**（如 `v0.3.0`）→ 走正式发布分支，会真的创建/更新 GitLab Release。
-- 选 **分支** → 走 `--snapshot` 预演分支，只在 `dist/` 里出产物，**不会**上传、
-  不会创建 Release。用来验证「这个提交能不能构建出全部架构」。
+- Select a **tag** (e.g. `v0.3.0`) → runs the official release path and really
+  creates/updates the GitLab Release.
+- Select a **branch** → runs the `--snapshot` dry-run path: artifacts only land
+  in `dist/`, and nothing is uploaded and no Release is created. Use it to
+  verify that "this commit can build every architecture".
 
-> job 名故意不叫 `release`：GitLab 里叫 `release` 的 job 会自动启用 `release:`
-> 关键字，流水线结束时 GitLab 会自己再建一个同名 Release，和 GoReleaser 创建的
-> Release 撞车。
+> The job is deliberately not named `release`: a job called `release` in GitLab
+> automatically enables the `release:` keyword, so at the end of the pipeline
+> GitLab creates another Release with the same name, colliding with the one
+> GoReleaser creates.
 
 ---
 
-## 4. 产物清单
+## 4. Artifact list
 
-每次发布产出 5 个架构 + 1 个校验和文件：
+Each release produces 5 architectures + 1 checksum file:
 
-| 平台 | 包名 |
+| Platform | Package name |
 | --- | --- |
-| linux/amd64 | `mptp_<版本号>_linux_amd64.tar.gz` |
-| linux/arm64 | `mptp_<版本号>_linux_arm64.tar.gz` |
-| darwin/amd64 | `mptp_<版本号>_darwin_amd64.tar.gz` |
-| darwin/arm64 | `mptp_<版本号>_darwin_arm64.tar.gz` |
-| windows/amd64 | `mptp_<版本号>_windows_amd64.zip` |
-| 校验和 | `checksums.txt`（sha256） |
+| linux/amd64 | `mptp_<version>_linux_amd64.tar.gz` |
+| linux/arm64 | `mptp_<version>_linux_arm64.tar.gz` |
+| darwin/amd64 | `mptp_<version>_darwin_amd64.tar.gz` |
+| darwin/arm64 | `mptp_<version>_darwin_arm64.tar.gz` |
+| windows/amd64 | `mptp_<version>_windows_amd64.zip` |
+| checksums | `checksums.txt` (sha256) |
 
-压缩包内容（解压后）：
+Archive contents (after extraction):
 
 ```
-mptp        # 二进制（windows 是 mptp.exe）
-README.md   # 仓库里目前没有 LICENSE 文件，所以包里只放 README
+mptp        # the binary (mptp.exe on windows)
+README.md   # the repo currently has no LICENSE file, so the archive only contains README
 ```
 
-二进制特征：
+Binary characteristics:
 
-- `CGO_ENABLED=0` 静态编译，不依赖 glibc 版本，扔到任何 Linux 上都能跑；
-- `-trimpath`，不泄漏构建机的目录结构；
-- `-s -w` 去符号表，体积更小；
-- `mod_timestamp` 取提交时间，同样的源码构建出来的包是可复现的。
+- `CGO_ENABLED=0` static build, no glibc version dependency — it runs on any Linux;
+- `-trimpath`, so the build machine's directory layout is not leaked;
+- `-s -w` strips the symbol table for a smaller size;
+- `mod_timestamp` uses the commit time, so builds from the same source are reproducible.
 
-### 校验
+### Verification
 
 ```bash
-sha256sum -c checksums.txt          # 下载完先校验完整性
-./mptp version                      # 确认版本号对得上
+sha256sum -c checksums.txt          # verify integrity first after downloading
+./mptp version                      # confirm the version number matches
 ```
 
-`goreleaser` 在每个平台构建完成后会自动跑一次 `scripts/verify-version.sh`，
-真的执行一遍产物（只在本机目标上执行，交叉编译的产物跳过），确认 `mptp version`
-输出里包含注入的版本号。**校验不过流水线直接失败**，避免把版本号错误的二进制发出去。
+After building on each platform, `goreleaser` automatically runs
+`scripts/verify-version.sh`, actually executing the artifact (only on the local
+target; cross-compiled artifacts are skipped) to confirm that the `mptp version`
+output contains the injected version number. **A failed check fails the
+pipeline**, so a binary with the wrong version number is never published.
 
 ---
 
-## 5. 本地预演（本地跑 goreleaser）
+## 5. Local dry run (run goreleaser locally)
 
-不用等 CI，本地就能把整条发布流水线跑一遍（只出产物，不上传）：
+No need to wait for CI — you can run the whole release pipeline locally
+(artifacts only, no upload):
 
 ```bash
-# 0. 装 goreleaser（固定 v2.5.1，带 sha256 校验）
+# 0. Install goreleaser (pinned to v2.5.1, with sha256 verification)
 export GORELEASER_VERSION=v2.5.1
 export GORELEASER_SHA256=dfdbde64f57a7667bdcf5906c5df8ceaf19fb3175c1b352534ed22ca78b7a4c7
 ./scripts/install-goreleaser.sh
 
-# 1. 只校验配置
-make release-check          # 等价于 goreleaser check
+# 1. Validate the config only
+make release-check          # equivalent to goreleaser check
 
-# 2. 完整预演：出全部架构的包 + checksums，但不发布
-make release-snapshot       # 等价于 goreleaser release --snapshot --clean
+# 2. Full dry run: packages for all architectures + checksums, but no publish
+make release-snapshot       # equivalent to goreleaser release --snapshot --clean
 ```
 
-产物在 `dist/` 下：
+Artifacts land under `dist/`:
 
 ```
 dist/mptp_0.0.0-snapshot_linux_amd64.tar.gz
@@ -165,70 +181,74 @@ dist/mptp_0.0.0-snapshot_windows_amd64.zip
 dist/checksums.txt
 ```
 
-预演版本号 = `git describe` 得到的版本号 + `-snapshot`（没有 tag 时是
-`0.0.0-snapshot`），不会污染真实版本号。
+The dry-run version = the version from `git describe` + `-snapshot` (without a
+tag it is `0.0.0-snapshot`), and it never pollutes the real version number.
 
-其它常用命令：
+Other common commands:
 
 ```bash
-make build                  # 只编当前平台，产物在 bin/mptp
+make build                  # build the current platform only; artifact in bin/mptp
 make build && ./bin/mptp version
-make release                # 保留的老目标：手工打 linux 两个架构的 tar.gz
-make clean                  # 清掉 bin/ 和 dist/
+make release                # kept legacy target: manually builds linux tar.gz for two architectures
+make clean                  # removes bin/ and dist/
 ```
 
 ---
 
-## 6. 回滚
+## 6. Rollback
 
-### 6.1 只是二进制坏了 / 选路效果变差
+### 6.1 Only the binary is broken / channel selection got worse
 
-直接换回上一个版本的二进制即可，不用动代码：
+Just swap back to the previous binary; no code change is needed:
 
 ```bash
-# 在 GitLab Release 页面下载旧版本产物
-curl -LO "<release 下载地址>/mptp_0.2.0_linux_amd64.tar.gz"
+# Download the old artifact from the GitLab Release page
+curl -LO "<release download URL>/mptp_0.2.0_linux_amd64.tar.gz"
 sha256sum -c checksums.txt
 tar xzf mptp_0.2.0_linux_amd64.tar.gz
 sudo install -m 0755 mptp /usr/local/bin/mptp
-systemctl restart mptp-client   # 或 mptp-server
+systemctl restart mptp-client   # or mptp-server
 ```
 
-### 6.2 代码有问题，需要撤掉这次改动
+### 6.2 The code is wrong and this change must be reverted
 
 ```bash
-# 1. 在 main 上做一个 revert 提交
-git revert <有问题的那次提交>
+# 1. Make a revert commit on main
+git revert <the problematic commit>
 git push origin main
 
-# 2. 用新的 patch 版本号重新发一个 tag（比如上一个是 v0.3.0，就发 v0.3.1）
-git tag -a v0.3.1 -m "revert v0.3.0 的选路改动"
+# 2. Release a new tag with a new patch version
+#    (e.g. if the last one was v0.3.0, release v0.3.1)
+git tag -a v0.3.1 -m "revert the v0.3.0 channel selection change"
 git push origin v0.3.1
 ```
 
-**不要**把已经发布过的 tag 删掉后复用同一个版本号（`v0.3.0` 发布过就不能再发
-一次 `v0.3.0`），否则用户手里的校验和会对不上。
+**Do not** delete an already published tag and reuse the same version number
+(once `v0.3.0` has been released you cannot publish `v0.3.0` again), or the
+checksums users hold will not match.
 
-### 6.3 发错了 Release
+### 6.3 Released the wrong Release
 
-- Release 内容不对（说明文字、产物不对）：重新跑一次流水线即可。
-  `.goreleaser.yaml` 里 `release.mode: replace`，同 tag 重跑会用新的说明覆盖旧的。
-- 整个 tag 发错了：删掉远端 tag 和对应的 Release，再按 6.2 用新版本号重发。
+- The Release content is wrong (description, artifacts): just rerun the
+  pipeline. `.goreleaser.yaml` sets `release.mode: replace`, so rerunning the
+  same tag overwrites the old description with the new one.
+- The whole tag is wrong: delete the remote tag and the corresponding Release,
+  then re-release with a new version number per 6.2.
 
 ```bash
-# 删远端 tag（GitLab 上同时把 Release 删掉）
+# Delete the remote tag (and the corresponding Release on GitLab)
 git push origin :refs/tags/v0.3.0
 ```
 
 ---
 
-## 7. 常见问题
+## 7. Common problems
 
-| 现象 | 原因 / 处理 |
+| Symptom | Cause / handling |
 | --- | --- |
-| `goreleaser` 报 `git doesn't contain any tags` | 当前提交没有 tag。正式发布要先打 tag；只想看产物就用 `--snapshot`。 |
-| `git describe` 取不到版本 | 不在 git 仓库里（源码包），会自动回退到 `internal/version` 里的常量。 |
-| 构建时提示工作区脏 | `goreleaser` 默认拒绝在有未提交改动时发正式版。先 commit 或 stash。 |
-| CI 里找不到 tag / changelog 是空的 | GitLab 默认浅克隆。流水线里已经设了 `GIT_DEPTH: "0"`，别删掉。 |
-| 上传失败 / 401 | `GITLAB_TOKEN` 没配、过期，或 scope 不够（需要 `api`）。 |
-| `make build` 出来的版本号是 `1e24bc2-dirty` | 正常：本地没有 tag，`git describe` 退化成短 commit 号，`-dirty` 表示工作区有未提交改动。 |
+| `goreleaser` reports `git doesn't contain any tags` | The current commit has no tag. An official release must be tagged first; if you only want artifacts, use `--snapshot`. |
+| `git describe` cannot get a version | Not inside a git repository (source tarball); it automatically falls back to the constant in `internal/version`. |
+| The build warns that the working tree is dirty | `goreleaser` refuses to make an official release with uncommitted changes by default. Commit or stash first. |
+| CI cannot find the tag / the changelog is empty | GitLab shallow-clones by default. The pipeline already sets `GIT_DEPTH: "0"`; do not delete it. |
+| Upload fails / 401 | `GITLAB_TOKEN` is missing, expired, or lacks scope (needs `api`). |
+| `make build` reports version `1e24bc2-dirty` | Normal: there is no local tag, so `git describe` degrades to the short commit hash, and `-dirty` means the working tree has uncommitted changes. |

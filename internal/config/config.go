@@ -20,12 +20,14 @@ type Listener struct {
 	Name   string `toml:"name"`
 	Listen string `toml:"listen"`
 
-	// Client 是这条 listener 归属的客户端身份。
+	// Client is the identity of the client this listener belongs to.
 	//
-	// 一个 relay 可以同时服务多个 bridge（家里不同的机器各跑一个 client），
-	// 每条业务的流量必须落到"提供这个 proxy 的那台机器"的通道上，否则
-	// OPEN <proxy> 会被发到别人的通道，连接直接失败。空串表示使用未命名
-	// 的那个池子，兼容只跑一个客户端的旧配置。
+	// One relay can serve several bridges at once (each machine at home runs
+	// its own client), and the traffic of each business connection must land
+	// on a channel of "the machine that provides this proxy"; otherwise
+	// OPEN <proxy> is sent to somebody else's channel and the connection
+	// fails outright. An empty string means the unnamed pool, which keeps
+	// the old single-client configuration working.
 	Client string `toml:"client"`
 }
 
@@ -100,7 +102,7 @@ type Transport struct {
 	Target string `toml:"target"`
 }
 
-// Server is the HK-side configuration.
+// Server is the relay-side configuration.
 type Server struct {
 	ChannelListen          string     `toml:"channel_listen"`
 	Token                  string     `toml:"token"`
@@ -140,10 +142,12 @@ type Server struct {
 
 // Client is the home-side configuration.
 type Client struct {
-	// ClientID 是这台机器的身份，relay 按它把通道分到不同的池子里。
+	// ClientID is the identity of this machine; the relay uses it to split
+	// channels into separate pools.
 	//
-	// 同一个 relay 上必须唯一。留空等价于"未命名"，此时该客户端只能被
-	// 没有声明 client 的 listener 使用（旧的单客户端配置）。
+	// It must be unique on a given relay. Leaving it empty is equivalent to
+	// "unnamed", in which case this client can only be used by a listener
+	// that declares no client (the old single-client configuration).
 	ClientID string `toml:"client_id"`
 
 	ServerAddr         string  `toml:"server_addr"`

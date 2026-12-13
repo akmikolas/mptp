@@ -1,4 +1,4 @@
-// Package server implements the mptp HK-side relay.
+// Package server implements the relay side of mptp.
 //
 // This file holds the striped path: a business connection that is spread
 // over several channels at once.

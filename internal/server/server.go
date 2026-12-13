@@ -1,4 +1,4 @@
-// Package server implements the mptp HK-side relay.
+// Package server implements the relay side of mptp.
 //
 // It accepts channel connections from home bridges, probes each channel's
 // throughput, keeps the fast ones in a pool, periodically re-probes idle
@@ -61,10 +61,11 @@ const (
 type Channel struct {
 	id    uint64
 
-	// clientID 是这条通道属于哪台 bridge。
+	// clientID is the bridge this channel belongs to.
 	//
-	// 一个 relay 可以同时服务多个 bridge，每条业务的流量必须落到
-	// "提供这个 proxy 的那台机器"的通道上，所以选路时先按它过滤。
+	// One relay can serve several bridges at once, and the traffic of each
+	// business connection must land on a channel of "the machine that
+	// provides this proxy", so channel selection filters by it first.
 	clientID string
 
 	conn  net.Conn
@@ -76,31 +77,34 @@ type Channel struct {
 	closed  atomic.Bool
 	probing atomic.Bool
 
-	// 被动测速：统计真实业务流量。
+	// Passive measurement: counts real business traffic.
 	//
-	// 合成探测在小探测包上不可信——整个包能被 smux 的接收缓冲区吞掉
-	// （MaxStreamBuffer 4 MiB vs 探测 1 MiB），tailRate() 算出的
-	// tailElapsed 趋近 0，速率虚高且无规律。被动测速统计的是真实负载的
-	// 字节数除以真实耗时，没有这个问题。
+	// Synthetic probing is unreliable on small probe packets: the whole
+	// packet can be swallowed by the smux receive buffer (MaxStreamBuffer
+	// 4 MiB vs a 1 MiB probe), tailRate() then computes a tailElapsed close
+	// to 0, and the rate is inflated and erratic. Passive measurement
+	// divides the real payload bytes by the real elapsed time, which does
+	// not have this problem.
 	//
-	// 计数放在 smux 之下的原始 conn 上（见 countingConn），这样 plain 和
-	// striped 两条数据路径都覆盖得到，不用在两个地方各加一次。
+	// The counter sits on the raw conn below smux (see countingConn), so both
+	// the plain and striped data paths are covered, without adding it twice.
 	counter     *byteCounter
-	passiveMbps atomic.Uint64 // math.Float64bits，最近一次被动算出的 Mbps
-	passiveAt   atomic.Int64  // 最近一次被动更新的 unix nano
+	passiveMbps atomic.Uint64 // math.Float64bits of the last passive Mbps
+	passiveAt   atomic.Int64  // unix nano of the last passive update
 }
 
-// byteCounter 统计一条通道上真实经过的字节数。
+// byteCounter counts the bytes that actually cross one channel.
 type byteCounter struct {
-	rx atomic.Uint64 // 从隧道读出（桥侧 → 用户）
-	tx atomic.Uint64 // 写入隧道（用户 → 桥侧）
+	rx atomic.Uint64 // read from the tunnel (bridge -> user)
+	tx atomic.Uint64 // written to the tunnel (user -> bridge)
 }
 
-// countingConn 在 smux 之下统计字节数。
+// countingConn counts bytes below smux.
 //
-// 放在这一层而不是 io.Copy 那一层，是因为条带化把一条业务连接拆到了多条
-// 通道上，如果按 stream 计数，每条通道只能看到自己那一份，算出来的不是
-// 通道的真实吞吐。原始 conn 上的字节数才是。
+// It sits at this layer rather than at the io.Copy layer because striping
+// splits one business connection across several channels: counting per
+// stream would show each channel only its own share, which is not the
+// channel's real throughput. The byte count on the raw conn is.
 type countingConn struct {
 	net.Conn
 	c *byteCounter
@@ -117,10 +121,11 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	c.c.tx.Add(uint64(n))
 	return n, err
 }
-// passiveTTL 是被动速率的最长有效期。
+// passiveTTL is the maximum validity of a passive rate.
 //
-// 超过这个时间没有业务流量，被动速率就不能代表通道当前的能力了
-// （通道可能已经退化），此时退回合成探测的读数。
+// After this long without business traffic the passive rate can no longer
+// represent the channel's current capacity (the channel may have degraded),
+// so the synthetic probe reading is used instead.
 const passiveTTL = 90 * time.Second
 
 // SetRateMbps stores the last measured throughput.
@@ -128,8 +133,10 @@ func (c *Channel) SetRateMbps(v float64) { c.rates.Store(math.Float64bits(v)) }
 
 // RateMbps returns the throughput used for routing.
 //
-// 优先用被动测速——它统计真实业务流量，不受 smux 接收缓冲区影响。
-// 只有在这个通道最近没有业务流量（被动速率过期）时，才退回合成探测的数字。
+// Passive measurement is preferred: it counts real business traffic and is
+// not affected by the smux receive buffer. Only when the channel has had no
+// business traffic recently (the passive rate expired) does it fall back to
+// the synthetic probe number.
 func (c *Channel) RateMbps() float64 {
 	if time.Since(time.Unix(0, c.passiveAt.Load())) < passiveTTL {
 		if v := math.Float64frombits(c.passiveMbps.Load()); v > 0 {
@@ -334,9 +341,10 @@ func (s *Server) handleChannel(ctx context.Context, conn net.Conn) {
 	}
 	ch := &Channel{id: s.seq.Add(1), clientID: clientID, conn: conn, sess: sess, counter: counter}
 	ch.SetRateMbps(rateMbps)
-	// 被动速率用探测值打底：通道空闲时没有业务流量可以统计，此时
-	// RateMbps 应当回到探测的读数，而不是 0（0 会让 pickScore 判成 +Inf，
-	// 空闲通道永远选不上）。
+	// The passive rate is seeded with the probe value: an idle channel has
+	// no business traffic to count, so RateMbps should return the probe
+	// reading rather than 0 (0 makes pickScore return +Inf, so an idle
+	// channel would never be picked).
 	ch.passiveMbps.Store(math.Float64bits(rateMbps))
 	ch.passiveAt.Store(time.Now().UnixNano())
 	if rtt <= 0 {
@@ -646,28 +654,35 @@ func (s *Server) reprobeLoop(ctx context.Context) {
 	}
 }
 
-// passiveSampleInterval 是被动测速的采样周期。
+// passiveSampleInterval is the sampling period of passive measurement.
 //
-// 10 秒足够让一次大传输体现出稳态速率，又不会让选路用上过期的数字。
+// Ten seconds is long enough for a large transfer to reach a steady rate,
+// and short enough that channel selection does not use a stale number.
 const passiveSampleInterval = 10 * time.Second
 
-// passiveMinBytes 是判定"这个周期真的有业务流量"的最小字节数。
+// passiveMinBytes is the minimum byte count for a period to count as real
+// business traffic.
 //
-// smux 每 5 秒发一个 keepalive NOP，那是几十字节的量级。如果把它算进速率，
-// 空闲通道会得到一个 ~25 bps 的"速率"，pickScore 的带宽项随即变成天文数字，
-// 选路退化成随机挑。只有真正跑过业务流量（>= 64 KiB / 10s = 52 kbps）
-// 的通道才更新被动速率；达不到的保留上一次的读数，让它自然过期。
+// smux sends a keepalive NOP every 5 seconds, on the order of tens of bytes.
+// Counting that as rate would give an idle channel a "rate" of ~25 bps, the
+// bandwidth term of pickScore would become astronomically large, and channel
+// selection would degenerate into random picking. Only a channel that really
+// carried business traffic (>= 64 KiB / 10s = 52 kbps) updates its passive
+// rate; one that did not keeps its previous reading and lets it expire.
 const passiveMinBytes = 64 * 1024
 
-// passiveLoop 周期性把每条通道的字节增量换算成速率。
+// passiveLoop periodically converts each channel's byte delta into a rate.
 //
-// 这是合成探测的替代品，也是选路真正可用的前提：探测包只有 1 MiB，
-// 而 smux 的接收缓冲区有 4 MiB，整个探测会被缓冲区吞掉，tailRate() 的
-// tailElapsed 趋近 0，速率虚高且无规律（实测报告 20–310 Mbps，而真实
-// 只有 11–34 Mbps）。速率是噪声时，pickScore 也是噪声，「选最快的通道」
-// 实际退化成随机挑。
+// This is the replacement for synthetic probing, and the precondition for
+// channel selection to be usable at all: a probe packet is only 1 MiB while
+// the smux receive buffer is 4 MiB, so the whole probe is swallowed by the
+// buffer, tailRate()'s tailElapsed approaches 0, and the rate is inflated
+// and erratic (measurements reported 20-310 Mbps when the real rate was only
+// 11-34 Mbps). When the rate is noise, pickScore is noise too, and "pick the
+// fastest channel" degenerates into random picking.
 //
-// 被动测速统计真实业务流量，不存在被缓冲区欺骗的问题。
+// Passive measurement counts real business traffic and cannot be fooled by
+// the buffer.
 func (s *Server) passiveLoop(ctx context.Context) {
 	t := time.NewTicker(passiveSampleInterval)
 	defer t.Stop()
@@ -694,21 +709,25 @@ func (s *Server) passiveLoop(ctx context.Context) {
 			p, ok := prev[ch.id]
 			prev[ch.id] = [2]uint64{rx, tx}
 			if !ok {
-				// 第一次见到这条通道：只记录基线，下一次才有增量。
+				// First time this channel is seen: record the baseline only,
+				// the delta comes next time.
 				continue
 			}
 			if rx < p[0] || tx < p[1] {
-				// 计数器只增不减；回绕或 id 被复用时丢弃这次样本。
+				// The counters only grow; drop this sample on wrap-around or
+				// id reuse.
 				continue
 			}
 			delta := (rx - p[0]) + (tx - p[1])
 			if delta < passiveMinBytes {
-				// keepalive 级别的小流量不算业务流量：保留上一次的读数，
-				// 让它自然过期（过期后 RateMbps 退回合成探测的数字）。
+				// keepalive-level traffic is not business traffic: keep the
+				// previous reading and let it expire (after expiry RateMbps
+				// falls back to the synthetic probe number).
 				continue
 			}
 			mbps := float64(delta) * 8 / passiveSampleInterval.Seconds() / 1e6
-			// 指数平滑：单次采样有突发，平滑之后才是能用来比较的稳态速率。
+			// Exponential smoothing: a single sample is bursty; only the
+			// smoothed value is a steady rate that can be compared.
 			if old := math.Float64frombits(ch.passiveMbps.Load()); old > 0 {
 				mbps = 0.6*mbps + 0.4*old
 			}
@@ -716,7 +735,8 @@ func (s *Server) passiveLoop(ctx context.Context) {
 			ch.passiveAt.Store(time.Now().UnixNano())
 			s.log.Debug("passive rate", "channel", ch.id, "mbps", mbps)
 		}
-		// 已经移出池的通道不再保留基线，避免 map 无限增长。
+		// Channels removed from the pool no longer keep a baseline, so the
+		// map cannot grow without bound.
 		for id := range prev {
 			if _, ok := alive[id]; !ok {
 				delete(prev, id)

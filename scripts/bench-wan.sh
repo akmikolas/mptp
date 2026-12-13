@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# 假 WAN 实测：在本机造一条像家宽↔中继的链路，用**真实二进制**和
-# scripts/bench.sh 跑一遍。
+# Fake-WAN benchmark: on this host build a link that resembles a residential-ISP <-> relay path,
+# then run scripts/bench.sh against the **real binary**.
 #
-# 链路的样子：
-#   - 一对 veth 当广域网，两端各加 15ms 延迟（= 30ms RTT）
-#   - 100 Mbps 的链路容量、0.2% 丢包
-#   - 每条连接单独限速到 3 Mbps（家宽对加密长连接做的事）
+# The link looks like:
+#   - a pair of veth interfaces as the WAN, 15ms delay on each side (= 30ms RTT)
+#   - 100 Mbps link capacity, 0.2% packet loss
+#   - per-connection rate limit of 3 Mbps (what a residential ISP does to encrypted long-lived connections)
 #
-# 拓扑：
+# Topology:
 #
-#   bench.sh ──(本机)──▶ 中继业务监听 127.0.0.1:19201
+#   bench.sh ──(this host)──▶ relay service listener 127.0.0.1:19201
 #                            ▲
-#                            │  通道（穿过整形过的 veth + 每连接限速）
+#                            │  channel (over the shaped veth + per-connection rate limit)
 #                            ▼
-#                          家里侧 mptp client ──▶ 本地目标服务
+#                          bridge-side mptp client ──▶ local target service
 #
-# 用法:
-#   scripts/bench-wan.sh [MB] [并发数]
+# Usage:
+#   scripts/bench-wan.sh [MB] [concurrency]
 #
-# 依赖: iproute2 (ip/tc)、openssl、python3。
+# Dependencies: iproute2 (ip/tc), openssl, python3.
 
 set -euo pipefail
 
@@ -37,7 +37,7 @@ DELAY_MS=15
 LOSS=0.2
 FLOW_MBPS=3
 
-# 端口都现场挑空闲的：脚本可能和别的测试撞端口，撞了就会测到别人的服务。
+# Pick free ports at runtime: the script may collide with other tests and then measure someone else's service.
 free_port() {
 	python3 - <<'PY'
 import socket
@@ -67,13 +67,13 @@ cleanup() {
 trap cleanup EXIT
 
 for cmd in ip tc openssl python3 curl; do
-	command -v "$cmd" >/dev/null || { echo "缺少 $cmd" >&2; exit 1; }
+	command -v "$cmd" >/dev/null || { echo "missing $cmd" >&2; exit 1; }
 done
 
-echo "▸ 构建二进制"
+echo "▸ Building binary"
 (cd "$ROOT" && go build -o "$BIN" ./cmd/mptp)
 
-echo "▸ 造广域网：${LINK_MBPS}Mbps / ${DELAY_MS}ms×2 (RTT $((DELAY_MS * 2))ms) / 丢包 ${LOSS}%"
+echo "▸ Creating WAN: ${LINK_MBPS}Mbps / ${DELAY_MS}ms×2 (RTT $((DELAY_MS * 2))ms) / loss ${LOSS}%"
 ip link add mptp-home type veth peer name mptp-relay
 ip addr add "$HOME_IP/$PREFIX" dev mptp-home
 ip addr add "$RELAY_IP/$PREFIX" dev mptp-relay
@@ -82,15 +82,15 @@ ip link set mptp-relay up
 tc qdisc add dev mptp-home root netem delay "${DELAY_MS}ms" rate "${LINK_MBPS}mbit" loss "${LOSS}%"
 tc qdisc add dev mptp-relay root netem delay "${DELAY_MS}ms" rate "${LINK_MBPS}mbit" loss "${LOSS}%"
 
-echo "▸ 目标服务（$MB MiB）与 REALITY 借证书用的本地 TLS 站点"
+echo "▸ Target service ($MB MiB) and a local TLS site for REALITY certificate borrowing"
 mkdir -p "$WORK/www"
 head -c $((MB * 1024 * 1024)) /dev/urandom > "$WORK/www/big.bin"
 (cd "$WORK/www" && python3 -m http.server "$TARGET_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
 PIDS+=($!)
 openssl req -x509 -newkey rsa:2048 -keyout "$WORK/key.pem" -out "$WORK/cert.pem" \
 	-days 2 -nodes -subj "/CN=example.com" -addext "subjectAltName=DNS:example.com" 2>/dev/null
-# 站点要多线程：REALITY 会把握手转发过去，通道一多，单线程的 s_server 会
-# 被拖住，探测就等不到答案了。
+# The site must be multithreaded: REALITY forwards handshakes there, and with many channels a
+# single-threaded s_server stalls and probes never get an answer.
 cat >"$WORK/tlsdest.py" <<'PYEOF'
 import http.server
 import socketserver
@@ -124,8 +124,8 @@ class Server(socketserver.ThreadingTCPServer):
 
     def get_request(self):
         sock, addr = self.socket.accept()
-        # 握手推迟到工作线程里做：包在监听套接字上时握手发生在 accept()
-        # 里（串行），通道一多就排队，REALITY 的探测会等不到答案。
+        # Defer the handshake to worker threads: if it happens inside accept() on the listening socket
+        # (serial), many channels queue up and REALITY probes never get an answer.
         return ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
 
 
@@ -145,22 +145,22 @@ if [[ "${1:-}" != "--no-transport" ]]; then
 		END{print p, u, s}')
 fi
 
-# 跑一个场景。参数：名字 通道数 条带宽度 是否用内置传输 并发数
+# Run one scenario. Args: name channels stripe-width use-builtin-transport concurrency
 run_scenario() {
 	local name="$1" pool="$2" stripe="$3" use_transport="$4" concurrency="$5"
 	local proxy_addr="" relay_endpoint
 
 	echo
-	echo "▸ 场景：$name（通道 $pool，条带 $stripe，内置传输 $use_transport，并发 $concurrency）"
+	echo "▸ Scenario: $name (channels $pool, stripe $stripe, builtin transport $use_transport, concurrency $concurrency)"
 
 	if [[ "$use_transport" == "1" ]]; then
 		relay_endpoint="$RELAY_IP:$TRANSPORT_PORT"
 	else
 		relay_endpoint="$RELAY_IP:$CHANNEL_PORT"
 	fi
-	echo "  限速代理 → $relay_endpoint"
+	echo "  throttling proxy -> $relay_endpoint"
 
-	# 每连接限速的代理，站在家里侧，把流量送过整形过的 veth。
+	# Per-connection throttling proxy on the bridge side that sends traffic over the shaped veth.
 	local proxy_log="$WORK/throttle.log"
 	(cd "$ROOT" && go run ./test/bench/throttle \
 		-listen "$HOME_IP:0" -target "$relay_endpoint" -mbps "$FLOW_MBPS") >"$proxy_log" 2>&1 &
@@ -171,14 +171,14 @@ run_scenario() {
 		[[ -n "$proxy_addr" ]] && break
 		sleep 0.2
 	done
-	[[ -n "$proxy_addr" ]] || { echo "限速代理起不来" >&2; exit 1; }
+	[[ -n "$proxy_addr" ]] || { echo "throttling proxy failed to start" >&2; exit 1; }
 
 	{
 		if [[ "$use_transport" == "1" ]]; then
-			# 内置传输在用时，通道监听只被本机的传输访问，必须绑回环。
+			# With the builtin transport in use the channel listener is only reached locally, so bind loopback.
 			echo "channel_listen = \"127.0.0.1:$CHANNEL_PORT\""
 		else
-			# 没有传输时，桥侧直接连这个端口，所以它得在广域网这一侧。
+			# Without a transport the bridge connects to this port directly, so it must be on the WAN side.
 			echo "channel_listen = \"$RELAY_IP:$CHANNEL_PORT\""
 		fi
 		echo "token = \"wan-token\""
@@ -235,11 +235,11 @@ run_scenario() {
 	local bridge_pid=$!
 	PIDS+=("$bridge_pid")
 
-	# 等**整个**通道池建好再测。
+	# Wait for the **entire** channel pool to be built before measuring.
 	#
-	# 中继不会用还没测过速率的通道（没有速率就无法判断它是不是慢通道），所以
-	# 池子还没填满的时候，到来的连接只会全挤到已测好的那一条上。等满了再测，
-	# 才是池子该有的样子。
+	# The relay does not use channels whose rate has not been probed (without a rate it cannot tell
+	# whether a channel is slow), so while the pool is not full, incoming connections all pile onto
+	# the already-probed one; measure only after it is full to see how the pool really behaves.
 	local ready=0
 	for _ in $(seq 1 240); do
 		local healthy
@@ -252,7 +252,7 @@ run_scenario() {
 		sleep 0.5
 	done
 	if [[ "$ready" != "1" ]]; then
-		echo "隧道没通：" >&2
+		echo "tunnel is down:" >&2
 		echo "--- client ---" >&2
 		tail -8 "$WORK/client.log" >&2
 		echo "--- server ---" >&2
@@ -261,15 +261,16 @@ run_scenario() {
 	fi
 
 	bash "$ROOT/scripts/bench.sh" "http://127.0.0.1:$LISTENER_PORT/big.bin" \
-		"http://127.0.0.1:$METRICS_PORT" "$concurrency" | sed -n '/── 实测/,$p'
+		"http://127.0.0.1:$METRICS_PORT" "$concurrency" | sed -n '/── Measured/,$p'
 
-	# 每条通道连接搬了多少字节：这是「数据到底摊到了几条通道上」的直接证据。
+	# Bytes moved by each channel connection: direct evidence of how many channels the data spreads over.
 	#
-	# 方向要说清楚：这条链路上**数据是家里侧推回中继的**——桥侧去连本地服务，
-	# 把响应推回中继，中继再交给用户。所以大块的数据在「上行」（桥→中继），
-	# 下行只有请求和几个命令。峰值也按上行算，那才是承载业务数据的那个方向。
-	echo "── 通道连接各自搬的字节（限速代理统计）────────────"
-	echo "   方向：up = 桥侧→中继（业务数据走这边），down = 中继→桥侧（请求）"
+	# Direction matters: on this link **data is pushed from the bridge back to the relay** -- the bridge
+	# connects to the local service and pushes the response back to the relay, which hands it to the
+	# user. The bulk data therefore flows upstream (bridge -> relay); downstream only carries requests
+	# and a few commands. Peaks are counted upstream too, the direction carrying user data.
+	echo "── Bytes moved per channel connection (throttler stats) ────────────"
+	echo "   direction: up = bridge -> relay (user data), down = relay -> bridge (requests)"
 	grep '^SNAP ' "$proxy_log" 2>/dev/null | awk '
 		{ n = $2; sub("conns=", "", n)
 		  upTotal = $5; sub("up_total=", "", upTotal)
@@ -277,8 +278,8 @@ run_scenario() {
 		  downTotal = $3; sub("down_total=", "", downTotal)
 		  if (upTotal + 0 > bestUp) { bestUp = upTotal + 0; bestN = n + 0; bestMax = upMax + 0; bestDown = downTotal + 0 } }
 		END {
-			if (bestUp == 0) { print "（没有统计到）"; exit }
-			printf "峰值：%s 条连接同时在跑，合计上行 %.1f MiB（下行 %.1f MiB），单条最多上行 %.1f MiB\n",
+			if (bestUp == 0) { print "(no stats collected)"; exit }
+			printf "peak: %s connections at once, total upstream %.1f MiB (downstream %.1f MiB), max single-conn upstream %.1f MiB\n",
 				bestN, bestUp / 1048576, bestDown / 1048576, bestMax / 1048576
 		}'
 
@@ -289,7 +290,7 @@ run_scenario() {
 
 echo
 echo "═══════════════════════════════════════════════════════"
-echo " 假 WAN：${LINK_MBPS}Mbps / RTT $((DELAY_MS * 2))ms / 丢包 ${LOSS}% / 每连接限速 ${FLOW_MBPS}Mbps"
+echo " Fake WAN: ${LINK_MBPS}Mbps / RTT $((DELAY_MS * 2))ms / loss ${LOSS}% / per-conn limit ${FLOW_MBPS}Mbps"
 echo "═══════════════════════════════════════════════════════"
 
 ONLY="${3:-}"
@@ -302,9 +303,9 @@ maybe_run() {
 	run_scenario "$@"
 }
 
-maybe_run "单通道（frp 式，无传输）" "单通道（frp 式，无传输）" 1 1 0 "$CONCURRENCY"
-maybe_run "单通道 + 内置 REALITY 传输" "单通道 + 内置 REALITY 传输" 1 1 1 "$CONCURRENCY"
-maybe_run "8 通道 + 内置传输（不条带）" "8 通道 + 内置传输（不条带）" 8 1 1 "$CONCURRENCY"
-maybe_run "8 通道 + 内置传输（条带化）" "8 通道 + 内置传输（条带化）" 8 8 1 "$CONCURRENCY"
-maybe_run "8 通道 + 内置传输（8 条并发业务连接）" "8 通道 + 内置传输（8 条并发业务连接）" 8 1 1 8
-maybe_run "8 通道 + 无传输（8 条并发业务连接）" "8 通道 + 无传输（8 条并发业务连接）" 8 1 0 8
+maybe_run "single channel (frp-style, no transport)" "single channel (frp-style, no transport)" 1 1 0 "$CONCURRENCY"
+maybe_run "single channel + builtin REALITY transport" "single channel + builtin REALITY transport" 1 1 1 "$CONCURRENCY"
+maybe_run "8 channels + builtin transport (no striping)" "8 channels + builtin transport (no striping)" 8 1 1 "$CONCURRENCY"
+maybe_run "8 channels + builtin transport (striping)" "8 channels + builtin transport (striping)" 8 8 1 "$CONCURRENCY"
+maybe_run "8 channels + builtin transport (8 concurrent user connections)" "8 channels + builtin transport (8 concurrent user connections)" 8 1 1 8
+maybe_run "8 channels + no transport (8 concurrent user connections)" "8 channels + no transport (8 concurrent user connections)" 8 1 0 8
