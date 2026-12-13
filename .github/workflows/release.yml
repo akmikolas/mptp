@@ -18,6 +18,14 @@ permissions:
 jobs:
   goreleaser:
     runs-on: ubuntu-latest
+    env:
+      # Pinned so an upstream release cannot silently change the artifacts.
+      # scripts/install-goreleaser.sh verifies the download against these sha256
+      # values, taken from the official checksums.txt for the same version:
+      #   https://github.com/goreleaser/goreleaser/releases/download/v2.5.1/checksums.txt
+      GORELEASER_VERSION: "v2.5.1"
+      GORELEASER_SHA256: "dfdbde64f57a7667bdcf5906c5df8ceaf19fb3175c1b352534ed22ca78b7a4c7"
+      GORELEASER_SHA256_ARM64: "f322203467acdc3fa1e56c77a34fb9b8f838c1742d14b5b0e283adf3261004fc"
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -38,8 +46,7 @@ jobs:
       - name: Test
         run: go test ./...
 
-      # Version pinned so an upstream release cannot silently change the artifacts.
-      # scripts/install-goreleaser.sh verifies the download against a sha256.
+      # Version and checksums come from the job-level env above.
       - name: Install goreleaser
         run: |
           GORELEASER_INSTALL_DIR="${{ runner.temp }}/bin" sh ./scripts/install-goreleaser.sh
