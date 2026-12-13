@@ -4,7 +4,7 @@ This document explains how mptp tags releases, how CI publishes them, what the
 artifacts look like, and how to roll back when something goes wrong.
 The release goal: change the channel selection / probe logic → create a tag →
 the pipeline automatically produces multi-architecture binaries and attaches
-them to a GitLab Release.
+them to a GitHub Release.
 
 ---
 
@@ -20,7 +20,7 @@ them to a GitLab Release.
 Rule details:
 
 - **Tag naming**: `vMAJOR.MINOR.PATCH`, e.g. `v0.3.0`; tags with a pre-release
-  suffix (`v0.3.0-rc1`) are automatically marked as a GitLab Pre-release by
+  suffix (`v0.3.0-rc1`) are automatically marked as a Pre-release by
   GoReleaser.
 - **Injection point**: the version constant lives in the `internal/version`
   package and is overridden at link time with `-X`:
@@ -53,60 +53,51 @@ git status
 # 2. Create the tag (annotated, so the changelog can trace it)
 git tag -a v0.3.0 -m "release v0.3.0"
 
-# 3. Push the tag (pushing the tag is what triggers the pipeline)
+# 3. Push the tag (pushing the tag is what triggers the workflow)
 git push origin v0.3.0
 ```
 
-After the tag is pushed, GitLab automatically runs the `goreleaser-release` job:
+After the tag is pushed, the `.github/workflows/release.yml` workflow runs:
 
 ```
-CI/CD > Pipelines > v0.3.0
+Actions > release > the run for the v0.3.0 tag
 ```
 
-The job does four things in order:
+The job does, in order:
 
 1. `go vet ./...`
 2. `go test ./...`
 3. `goreleaser check` (validates that `.goreleaser.yaml` is legal)
-4. `goreleaser release --clean` (build + package + upload + create the GitLab Release)
+4. `goreleaser release --clean` (build + package + upload + create the GitHub Release)
 
-> The release commit / tag push is handled by the Lead; nobody needs to do
-> anything by hand on the CI side.
+### Credentials
 
-### Variables to configure in CI
-
-Add one under `Settings > CI/CD > Variables`:
-
-| Variable | Type | Description |
-| --- | --- | --- |
-| `GITLAB_TOKEN` | Masked | Project/Group Access Token, with at least the `api` scope |
-
-Without this variable, a pipeline with a tag fails immediately (the script
-explicitly reports "GITLAB_TOKEN is missing").
+**Nothing to configure.** Actions provides `GITHUB_TOKEN` automatically, and the
+workflow passes it to the release step. The workflow declares
+`permissions: contents: write`, which is what the token needs to create a
+Release; no personal access token is required and none is stored in the repo.
 
 ---
 
 ## 3. CI trigger rules
 
-`.gitlab-ci.yml` contains two jobs:
+There are two workflows under `.github/workflows/`:
 
-| job | stage | trigger | description |
-| --- | --- | --- | --- |
-| `build-and-test` | `test` | manual | Keeps the original behavior: `go vet` + `go test` + `make build` |
-| `goreleaser-release` | `release` | automatically on a `vX.Y.Z` tag; can also be triggered manually | official release |
+| workflow | trigger | description |
+| --- | --- | --- |
+| `ci.yml` | every push and pull request | `go vet` + `go test` + `make build` |
+| `release.yml` | a `vX.Y.Z` tag, or manual dispatch | official release (manual dispatch builds a snapshot instead) |
 
-Manual trigger: `CI/CD > Pipelines > Run pipeline`, then select a branch or tag:
+Manual run: `Actions > release > Run workflow`.
 
-- Select a **tag** (e.g. `v0.3.0`) → runs the official release path and really
-  creates/updates the GitLab Release.
-- Select a **branch** → runs the `--snapshot` dry-run path: artifacts only land
-  in `dist/`, and nothing is uploaded and no Release is created. Use it to
-  verify that "this commit can build every architecture".
+- On a **tag** (e.g. `v0.3.0`) the workflow really creates/updates the GitHub Release.
+- On a **manual dispatch** it takes the `--snapshot` path: artifacts only land in
+  `dist/`, nothing is uploaded and no Release is created. Use it to verify that
+  "this commit can build every architecture".
 
-> The job is deliberately not named `release`: a job called `release` in GitLab
-> automatically enables the `release:` keyword, so at the end of the pipeline
-> GitLab creates another Release with the same name, colliding with the one
-> GoReleaser creates.
+> `release.yml` checks out with `fetch-depth: 0`. GoReleaser derives both the
+> version from the tag and the changelog from commit history, so a shallow clone
+> would see neither.
 
 ---
 
@@ -126,8 +117,10 @@ Each release produces 5 architectures + 1 checksum file:
 Archive contents (after extraction):
 
 ```
-mptp        # the binary (mptp.exe on windows)
-README.md   # the repo currently has no LICENSE file, so the archive only contains README
+mptp                 # the binary (mptp.exe on windows)
+README.md
+LICENSE
+THIRD-PARTY-NOTICES.md
 ```
 
 Binary characteristics:
@@ -136,6 +129,10 @@ Binary characteristics:
 - `-trimpath`, so the build machine's directory layout is not leaked;
 - `-s -w` strips the symbol table for a smaller size;
 - `mod_timestamp` uses the commit time, so builds from the same source are reproducible.
+
+> The archives include `LICENSE` (MIT) and `THIRD-PARTY-NOTICES.md` because mptp
+> embeds Xray-core, which is MPL 2.0. When redistributing a binary you must keep
+> those notices and ship the MPL 2.0 text alongside it.
 
 ### Verification
 
@@ -148,7 +145,7 @@ After building on each platform, `goreleaser` automatically runs
 `scripts/verify-version.sh`, actually executing the artifact (only on the local
 target; cross-compiled artifacts are skipped) to confirm that the `mptp version`
 output contains the injected version number. **A failed check fails the
-pipeline**, so a binary with the wrong version number is never published.
+workflow**, so a binary with the wrong version number is never published.
 
 ---
 
@@ -202,8 +199,8 @@ make clean                  # removes bin/ and dist/
 Just swap back to the previous binary; no code change is needed:
 
 ```bash
-# Download the old artifact from the GitLab Release page
-curl -LO "<release download URL>/mptp_0.2.0_linux_amd64.tar.gz"
+# Download the old artifact from the GitHub Release page
+curl -LO "https://github.com/akmikolas/mptp/releases/download/v0.2.0/mptp_0.2.0_linux_amd64.tar.gz"
 sha256sum -c checksums.txt
 tar xzf mptp_0.2.0_linux_amd64.tar.gz
 sudo install -m 0755 mptp /usr/local/bin/mptp
@@ -230,13 +227,13 @@ checksums users hold will not match.
 ### 6.3 Released the wrong Release
 
 - The Release content is wrong (description, artifacts): just rerun the
-  pipeline. `.goreleaser.yaml` sets `release.mode: replace`, so rerunning the
+  workflow. `.goreleaser.yaml` sets `release.mode: replace`, so rerunning the
   same tag overwrites the old description with the new one.
 - The whole tag is wrong: delete the remote tag and the corresponding Release,
   then re-release with a new version number per 6.2.
 
 ```bash
-# Delete the remote tag (and the corresponding Release on GitLab)
+# Delete the remote tag (also remove the draft Release in the GitHub UI)
 git push origin :refs/tags/v0.3.0
 ```
 
@@ -249,6 +246,6 @@ git push origin :refs/tags/v0.3.0
 | `goreleaser` reports `git doesn't contain any tags` | The current commit has no tag. An official release must be tagged first; if you only want artifacts, use `--snapshot`. |
 | `git describe` cannot get a version | Not inside a git repository (source tarball); it automatically falls back to the constant in `internal/version`. |
 | The build warns that the working tree is dirty | `goreleaser` refuses to make an official release with uncommitted changes by default. Commit or stash first. |
-| CI cannot find the tag / the changelog is empty | GitLab shallow-clones by default. The pipeline already sets `GIT_DEPTH: "0"`; do not delete it. |
-| Upload fails / 401 | `GITLAB_TOKEN` is missing, expired, or lacks scope (needs `api`). |
+| The workflow cannot find the tag / the changelog is empty | The default clone is shallow. `release.yml` sets `fetch-depth: 0`; do not remove it. |
+| Upload fails / 401 or 403 | `GITHUB_TOKEN` is missing, or the workflow is not granted `contents: write`. Check the `permissions:` block. |
 | `make build` reports version `1e24bc2-dirty` | Normal: there is no local tag, so `git describe` degrades to the short commit hash, and `-dirty` means the working tree has uncommitted changes. |

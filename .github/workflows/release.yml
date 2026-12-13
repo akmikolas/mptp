@@ -1,0 +1,70 @@
+name: release
+
+# Publishing is driven by tags of the form vX.Y.Z.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "Build artifacts only (no upload, no release)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          # goreleaser derives the version from git tags and the changelog from
+          # history, so a shallow clone is not enough.
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      # Version pinned so an upstream release cannot silently change the artifacts.
+      # scripts/install-goreleaser.sh verifies the download against a sha256.
+      - name: Install goreleaser
+        run: |
+          GORELEASER_INSTALL_DIR="${{ runner.temp }}/bin" sh ./scripts/install-goreleaser.sh
+          echo "${{ runner.temp }}/bin" >> "$GITHUB_PATH"
+
+      - name: Validate goreleaser config
+        run: goreleaser check
+
+      - name: Release
+        env:
+          # Provided automatically by Actions; used only to publish the release.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual run: building a snapshot (no upload)"
+            goreleaser release --snapshot --clean
+          else
+            goreleaser release --clean
+          fi
+
+      - name: Keep artifacts for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -10,7 +10,7 @@
 #   MPTP_TARGET_ARCH       target platform architecture (e.g. amd64)
 #
 # Non-zero exit means verification failed -- GoReleaser aborts the whole release pipeline,
-# preventing binaries with a wrong version from reaching GitLab Release.
+# preventing binaries with a wrong version from reaching a GitHub Release.
 
 set -eu
 

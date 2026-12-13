@@ -1,6 +1,6 @@
 # mptp release configuration (GoReleaser v2 config format, version: 2)
 #
-# Goal: one-shot multi-arch statically linked binaries, automatically published to GitLab Release.
+# Goal: one-shot multi-arch statically linked binaries, automatically published to a GitHub Release.
 #
 # Key conventions:
 #   - The version is injected into internal/version.Version (not main.version): the constant's
@@ -10,7 +10,7 @@
 #     it run on any Linux / macOS machine without worrying about the glibc version.
 #   - The repo has no LICENSE file yet, so archives only include README.md; once a LICENSE
 #     is added, include it in the files list (do not reference a nonexistent file).
-#   - This repo is GitLab (not GitHub), so gitlab_urls and changelog.use=git are explicit;
+#   - Publishing targets GitHub Releases; the token comes from the environment;
 #     otherwise GoReleaser calls the GitHub API and always fails.
 #
 # Dependency version: GoReleaser v2.5.1 (pinned in CI and sha256-verified).
@@ -88,9 +88,12 @@ archives:
       - goos: windows
         format: zip
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    # The repo has no LICENSE, so only README.md is included here.
+    # Ship the licensing material with every archive: mptp is MIT, but it embeds
+    # Xray-core (MPL 2.0), so redistributing a binary requires keeping those notices.
     files:
       - README.md
+      - LICENSE
+      - THIRD-PARTY-NOTICES.md
     # No extra wrapping directory: the mptp binary appears directly after unpacking, which simplifies deploy scripts.
     wrap_in_directory: false
 
@@ -105,8 +108,8 @@ checksum:
 # Changelog
 # ---------------------------------------------------------------------------
 changelog:
-  # GitLab is not GitHub, so use git explicitly against local commit history,
-  # otherwise GoReleaser calls the GitHub API for release notes (always fails without a token).
+  # Build release notes from local commit history, so `goreleaser` works locally
+  # without any API token. CI with GITHUB_TOKEN may switch this to the API if desired.
   use: git
   sort: asc
   filters:
@@ -121,25 +124,20 @@ changelog:
       - "^Merge remote-tracking"
 
 # ---------------------------------------------------------------------------
-# Publish to GitLab Release
+# Publish to GitHub Release
 # ---------------------------------------------------------------------------
 release:
   # prerelease: auto -- tags with an -rc/-beta style suffix are marked as pre-releases.
   prerelease: auto
   # Re-running the pipeline for the same tag overwrites the old release notes with new ones.
   mode: replace
-  gitlab:
-    owner: root
+  github:
+    owner: akmikolas
     name: mptp
 
-# Only accept a GitLab token: if a GITHUB_TOKEN happens to exist on the local/CI machine,
-# GoReleaser would otherwise mistake the repo for GitHub and upload there.
-force_token: gitlab
-
-# Self-hosted GitLab API / download URLs (the default is gitlab.com and must be overridden).
-gitlab_urls:
-  api: "https://gitlab.example.com/api/v4"
-  download: "https://gitlab.example.com"
+# Only accept a GitHub token for publishing. The token comes from the environment
+# (GITHUB_TOKEN in Actions); it is never written to this file.
+force_token: github
 
 # ---------------------------------------------------------------------------
 # Snapshot (local dry run: goreleaser release --snapshot --clean)

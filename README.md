@@ -532,7 +532,7 @@ With `metrics_listen` set, `http://<addr>/metrics` exposes:
 - **P3 (done)** — RTT measurement via `PING`/`PONG` at handshake and on re-probe;
   bandwidth/latency-aware selection scoring by expected completion time with event-driven
   wakeups instead of a 20 ms poll; goreleaser releases (multi-arch artifacts, checksums,
-  GitLab releases — see `docs/RELEASE.md`).
+  GitHub releases — see `docs/RELEASE.md`).
 - **P4 (done)** — **striping**: one business connection split into blocks across several
   channels so a single stream is no longer capped by one channel. Controlled by
   `stripe_width`, **default 1 = off**; a width of `4` is a reasonable production starting

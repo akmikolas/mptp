@@ -47,7 +47,7 @@ release:
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o dist/$(BIN)-linux-arm64 ./cmd/mptp
 	@cd dist && tar czf $(BIN)-$(VERSION)-linux-amd64.tar.gz $(BIN)-linux-amd64 && tar czf $(BIN)-$(VERSION)-linux-arm64.tar.gz $(BIN)-linux-arm64
 
-# Official release: multi-arch artifacts + checksum + automatic publishing to GitLab Release.
+# Official release: multi-arch artifacts + checksum + automatic publishing to a GitHub Release.
 # Must run on a tagged commit (goreleaser derives the version from the tag).
 release-goreleaser:
 	$(GORELEASER) release --clean
