@@ -103,3 +103,42 @@ func TestChannelCarriesClientID(t *testing.T) {
 		t.Fatalf("clientID = %q, want %q", ch.clientID, "ragflow")
 	}
 }
+
+// pool_size 是每个客户端的上限，不是全局上限。
+//
+// 一个 relay 服务多个 bridge 时，如果上限是全局的，第一个连上的
+// bridge 会占满整个池子，后面的 bridge 一条通道都建不起来 —— 它们
+// 的 listener 会一直报「没有可用通道」。
+func TestPoolLimitIsPerClient(t *testing.T) {
+	s := newTestServer()
+	s.cfg.PoolSize = 2
+
+	// gitlab 先来，占满它自己的 2 条。
+	for i := 0; i < 2; i++ {
+		s.addChannel(clientChannel(uint64(i+1), "gitlab", 40, 20*time.Millisecond))
+	}
+	if n := s.clientChannelCountLocked("gitlab"); n != 2 {
+		t.Fatalf("gitlab channels = %d, want 2", n)
+	}
+
+	// pve1 来了，它不该被 gitlab 占掉的池子挤掉。
+	s.addChannel(clientChannel(3, "pve1", 40, 20*time.Millisecond))
+	if n := s.clientChannelCountLocked("pve1"); n != 1 {
+		t.Fatalf("pve1 channels = %d, want 1", n)
+	}
+	if n := s.clientChannelCountLocked("gitlab"); n != 2 {
+		t.Fatalf("gitlab channels = %d, want 2 (unchanged)", n)
+	}
+
+	// pve1 再来一条，凑满自己的上限。
+	s.addChannel(clientChannel(4, "pve1", 40, 20*time.Millisecond))
+	if n := s.clientChannelCountLocked("pve1"); n != 2 {
+		t.Fatalf("pve1 channels = %d, want 2", n)
+	}
+
+	// pve1 的第 3 条必须被拒。
+	s.addChannel(clientChannel(5, "pve1", 40, 20*time.Millisecond))
+	if n := s.clientChannelCountLocked("pve1"); n != 2 {
+		t.Fatalf("pve1 channels = %d, want 2 (the third one must be dropped)", n)
+	}
+}

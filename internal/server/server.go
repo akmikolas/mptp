@@ -473,7 +473,12 @@ func (s *Server) addChannel(ch *Channel) {
 	// reconnect of the bridge, and the channels of the previous round
 	// would stay in it: the relay would then hand out channels that are
 	// already gone.
-	if max := s.cfg.PoolSize; max > 0 && len(s.chans) >= max {
+	//
+	// The limit is per client, not global: one relay serves several
+	// bridges, and each of them opens pool_size channels of its own. A
+	// global limit would let the first bridge that connects take the
+	// whole pool and starve the others.
+	if max := s.cfg.PoolSize; max > 0 && s.clientChannelCountLocked(ch.clientID) >= max {
 		// The pool is full. The new channel is dropped, not swapped for
 		// one that is already in the pool: the channels in the pool carry
 		// live traffic, and dropping one of them would make the bridge
@@ -488,6 +493,20 @@ func (s *Server) addChannel(ch *Channel) {
 	s.chans = append(s.chans, ch)
 	s.broadcastLocked()
 	s.mu.Unlock()
+}
+
+// clientChannelCountLocked returns how many channels the given client
+// currently has in the pool.
+//
+// The caller must hold s.mu.
+func (s *Server) clientChannelCountLocked(clientID string) int {
+	n := 0
+	for _, ch := range s.chans {
+		if ch.clientID == clientID {
+			n++
+		}
+	}
+	return n
 }
 
 // worstLocked returns the channel with the lowest rate, or nil when the
