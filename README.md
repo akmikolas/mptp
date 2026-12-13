@@ -572,7 +572,28 @@ configuration in memory.
 
 ## Disclaimer
 
-mptp is a networking tool provided as-is, without warranty of any kind. You are
-responsible for how you deploy it: check that your use complies with the terms of service
-of any network you use it on and with the laws that apply to you. The authors are not
-responsible for misuse.
+mptp is a networking tool, provided "as is", without warranty of any kind. The
+MIT License disclaims all liability for defects, data loss and damages.
+
+**Acceptable use.** You are solely responsible for how you use this software. In
+particular:
+
+- **Terms of service.** You must comply with the terms of service of every network
+  you use it on. Many ISPs restrict aggregating bandwidth across multiple
+  connections or circumventing traffic management. Breaching those terms is a matter
+  between you and your provider, and typical consequences range from throttling to
+  service termination.
+- **Applicable law.** You must comply with the laws that apply to you, including laws
+  governing cross-border data transport, encrypted communication and telecommunications
+  services. These vary widely between jurisdictions.
+- **Not a public service.** Do not operate this software as a relay service for third
+  parties unless you have established the regulatory requirements that apply to you.
+  Publishing a tool and operating a service are different activities with different
+  obligations.
+
+**No legal advice.** This project does not provide legal advice, and nothing in this
+repository should be read as such. If you are unsure whether a particular use is
+permitted, consult a qualified lawyer in your jurisdiction.
+
+The authors do not control how this software is deployed and accept no liability for
+misuse.
