@@ -59,7 +59,7 @@ const (
 
 // Channel is one accepted bridge connection carrying an smux session.
 type Channel struct {
-	id    uint64
+	id uint64
 
 	// clientID is the bridge this channel belongs to.
 	//
@@ -91,12 +91,52 @@ type Channel struct {
 	counter     *byteCounter
 	passiveMbps atomic.Uint64 // math.Float64bits of the last passive Mbps
 	passiveAt   atomic.Int64  // unix nano of the last passive update
+
+	// probeBytes counts the bytes moved by re-probes on this channel.
+	//
+	// A re-probe runs over an smux stream on the same raw conn as the
+	// business streams, so its bytes end up in counter as well. They are
+	// not business traffic and the passive sampler subtracts them: without
+	// that an idle channel would read probe_bytes per sample window
+	// (~0.84 Mbps with the 1 MiB / 10 s defaults), far below its real
+	// capacity, and pickScore would prefer a busy channel over an idle one.
+	probeBytes atomic.Uint64
 }
 
 // byteCounter counts the bytes that actually cross one channel.
 type byteCounter struct {
 	rx atomic.Uint64 // read from the tunnel (bridge -> user)
 	tx atomic.Uint64 // written to the tunnel (user -> bridge)
+}
+
+// passiveSample is the counter snapshot of one channel at a passive sample.
+// It holds the business byte counters and the re-probe byte counter so the
+// next sample can subtract the probe traffic from the business delta.
+type passiveSample struct {
+	rx, tx uint64
+	probe  uint64
+}
+
+// businessDelta returns the bytes that crossed the channel as business
+// traffic between two samples.
+//
+// Re-probes travel over the same raw conn as business streams, so their
+// bytes land in the same counter. They are not business traffic: subtracting
+// them keeps an idle channel from being pinned to probe_bytes/sample_interval
+// (0.84 Mbps with the defaults), which would make it score worse than a
+// channel that is actually busy.
+func businessDelta(prev, cur passiveSample) uint64 {
+	if cur.rx < prev.rx || cur.tx < prev.tx || cur.probe < prev.probe {
+		// The counters only grow; treat a wrap-around or id reuse as no
+		// traffic.
+		return 0
+	}
+	total := (cur.rx - prev.rx) + (cur.tx - prev.tx)
+	probe := cur.probe - prev.probe
+	if probe >= total {
+		return 0
+	}
+	return total - probe
 }
 
 // countingConn counts bytes below smux.
@@ -121,6 +161,7 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	c.c.tx.Add(uint64(n))
 	return n, err
 }
+
 // passiveTTL is the maximum validity of a passive rate.
 //
 // After this long without business traffic the passive rate can no longer
@@ -682,12 +723,13 @@ const passiveMinBytes = 64 * 1024
 // fastest channel" degenerates into random picking.
 //
 // Passive measurement counts real business traffic and cannot be fooled by
-// the buffer.
+// the buffer. Re-probes traverse the same raw conn, so their bytes are
+// subtracted before the delta is turned into a rate (see businessDelta).
 func (s *Server) passiveLoop(ctx context.Context) {
 	t := time.NewTicker(passiveSampleInterval)
 	defer t.Stop()
 
-	prev := make(map[uint64][2]uint64)
+	prev := make(map[uint64]passiveSample)
 	for {
 		select {
 		case <-ctx.Done():
@@ -695,52 +737,68 @@ func (s *Server) passiveLoop(ctx context.Context) {
 		case <-t.C:
 		}
 
-		s.mu.Lock()
-		chans := append([]*Channel(nil), s.chans...)
-		s.mu.Unlock()
+		s.passiveTick(prev)
+	}
+}
 
-		alive := make(map[uint64]struct{}, len(chans))
-		for _, ch := range chans {
-			alive[ch.id] = struct{}{}
-			if ch.counter == nil {
-				continue
-			}
-			rx, tx := ch.counter.rx.Load(), ch.counter.tx.Load()
-			p, ok := prev[ch.id]
-			prev[ch.id] = [2]uint64{rx, tx}
-			if !ok {
-				// First time this channel is seen: record the baseline only,
-				// the delta comes next time.
-				continue
-			}
-			if rx < p[0] || tx < p[1] {
-				// The counters only grow; drop this sample on wrap-around or
-				// id reuse.
-				continue
-			}
-			delta := (rx - p[0]) + (tx - p[1])
-			if delta < passiveMinBytes {
-				// keepalive-level traffic is not business traffic: keep the
-				// previous reading and let it expire (after expiry RateMbps
-				// falls back to the synthetic probe number).
-				continue
-			}
-			mbps := float64(delta) * 8 / passiveSampleInterval.Seconds() / 1e6
-			// Exponential smoothing: a single sample is bursty; only the
-			// smoothed value is a steady rate that can be compared.
-			if old := math.Float64frombits(ch.passiveMbps.Load()); old > 0 {
-				mbps = 0.6*mbps + 0.4*old
-			}
-			ch.passiveMbps.Store(math.Float64bits(mbps))
-			ch.passiveAt.Store(time.Now().UnixNano())
-			s.log.Debug("passive rate", "channel", ch.id, "mbps", mbps)
+// passiveTick takes one sample of every channel and updates the passive
+// rates. prev holds the previous counter snapshot per channel id; the first
+// time a channel is seen only its baseline is recorded.
+//
+// It is a separate method so the sampling rules can be tested without
+// waiting for the 10 s ticker.
+func (s *Server) passiveTick(prev map[uint64]passiveSample) {
+	s.mu.Lock()
+	chans := append([]*Channel(nil), s.chans...)
+	s.mu.Unlock()
+
+	alive := make(map[uint64]struct{}, len(chans))
+	for _, ch := range chans {
+		alive[ch.id] = struct{}{}
+		if ch.counter == nil {
+			continue
 		}
-		// Channels removed from the pool no longer keep a baseline, so the
-		// map cannot grow without bound.
-		for id := range prev {
-			if _, ok := alive[id]; !ok {
-				delete(prev, id)
-			}
+		cur := passiveSample{
+			rx:    ch.counter.rx.Load(),
+			tx:    ch.counter.tx.Load(),
+			probe: ch.probeBytes.Load(),
+		}
+		p, ok := prev[ch.id]
+		prev[ch.id] = cur
+		if !ok {
+			// First time this channel is seen: record the baseline only,
+			// the delta comes next time.
+			continue
+		}
+		if ch.probing.Load() {
+			// A re-probe is in flight: its bytes are already in counter
+			// but probeBytes is only updated when the probe returns.
+			// Skip the window rather than mistake probe traffic for
+			// business traffic.
+			continue
+		}
+		delta := businessDelta(p, cur)
+		if delta < passiveMinBytes {
+			// keepalive-level traffic is not business traffic: keep the
+			// previous reading and let it expire (after expiry RateMbps
+			// falls back to the synthetic probe number).
+			continue
+		}
+		mbps := float64(delta) * 8 / passiveSampleInterval.Seconds() / 1e6
+		// Exponential smoothing: a single sample is bursty; only the
+		// smoothed value is a steady rate that can be compared.
+		if old := math.Float64frombits(ch.passiveMbps.Load()); old > 0 {
+			mbps = 0.6*mbps + 0.4*old
+		}
+		ch.passiveMbps.Store(math.Float64bits(mbps))
+		ch.passiveAt.Store(time.Now().UnixNano())
+		s.log.Debug("passive rate", "channel", ch.id, "mbps", mbps)
+	}
+	// Channels removed from the pool no longer keep a baseline, so the
+	// map cannot grow without bound.
+	for id := range prev {
+		if _, ok := alive[id]; !ok {
+			delete(prev, id)
 		}
 	}
 }
@@ -788,6 +846,22 @@ func (s *Server) reprobeAll() {
 func (s *Server) reprobe(ch *Channel) (float64, time.Duration, error) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
+
+	// Account for the bytes this re-probe moves: the probe runs over an smux
+	// stream on the same raw conn as business traffic, so its bytes show up
+	// in ch.counter too. Recording the delta lets the passive sampler
+	// subtract them (businessDelta); otherwise an idle channel would be
+	// measured as probe_bytes per sample window (~0.84 Mbps with the
+	// defaults) and would score worse than a busy channel.
+	if ch.counter != nil {
+		before := ch.counter.rx.Load() + ch.counter.tx.Load()
+		defer func() {
+			after := ch.counter.rx.Load() + ch.counter.tx.Load()
+			if after > before {
+				ch.probeBytes.Add(after - before)
+			}
+		}()
+	}
 
 	n, chunks := protocol.NormalizeProbeSize(s.cfg.ProbeBytes)
 	chunk := protocol.ProbeChunkSize
