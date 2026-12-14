@@ -1,8 +1,8 @@
 package protocol
 
 import (
-	"strings"
 	"bytes"
+	"strings"
 	"testing"
 )
 
