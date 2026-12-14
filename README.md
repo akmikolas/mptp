@@ -222,12 +222,13 @@ See `conf/server.example.toml` and `conf/client.example.toml`.
 | `metrics_listen` | Prometheus text metrics listener (empty = disabled) |
 | `queue_timeout_seconds` | How long a user connection queues while no fast channel exists |
 | `stripe_width` | How many channels one business connection is spread over (**default 1 = off**; 2–16 enables striping) |
-| `[[listeners]]` | Local port that an nginx upstream points at, plus a name |
+| `[[listeners]]` | Local port that an nginx upstream points at, a `name`, and `client` (which bridge's channels may serve it; empty = unnamed pool) |
 | `[transport]` | Embedded transport block (see below); **omitted = disabled**, falling back to plain TCP channels |
 
 | Client | Meaning |
 |---|---|
 | `server_addr` | Server address; **with `[transport]`, use the relay's public address** (the embedded transport dials that, not the channel listener port) |
+| `client_id` | Identity of this bridge. The relay groups channels into a pool per id, and each listener only selects from the channels of the `client` it declares. Empty = unnamed pool (single-client setup) |
 | `socks5` | Local Xray SOCKS5 (empty = direct, test use only); **not needed with `[transport]`**, which ships an in-process SOCKS5 |
 | `pool_size` | Number of concurrent channels |
 | `[[proxies]]` | Names must correspond one-to-one with the server's listeners |
@@ -360,20 +361,29 @@ server: transport: the site "www.example.com:443" did not answer the handshake p
 How to choose a site, common pitfalls, and an error-message reference are in
 `docs/TRANSPORT.md`.
 
-## Protocol v1
+## Protocol v2
 
 ```
 magic "MPTP" (4) | version (1) | type (1) | payload len (4, LE) | payload
 ```
 
+The current wire version is **2**. Since version 2 the `HELLO` frame carries the client
+identity, so one relay can serve several bridges (see *Multi-client* above).
+
 | Frame | Direction | Meaning |
 |---|---|---|
-| `HELLO` | client → server | `nonce(16) \|\| HMAC-SHA256(token, nonce)(32)` |
+| `HELLO` | client → server | `clientIDLen(2, LE) \|\| clientID \|\| nonce(16) \|\| HMAC-SHA256(token, clientIDLen \|\| clientID \|\| nonce)(32)` |
 | `HELLO_OK` / `AUTH_ERR` | server → client | Authentication result |
 | `PING` | server → client | 8 random bytes, used to measure RTT |
 | `PONG` | client → server | Echoes the `PING` payload verbatim |
 | `PROBE` | server → client | `uint32 n`; asks for `n` bytes echoed back in 256 KB chunks |
 | `PROBE_ACK` | client → server | One 256 KB chunk per frame, `n/256KB` frames; the relay measures only the second half |
+
+- The client identity is at most 64 bytes (`MaxClientIDLen`). The HMAC covers the
+  identity, so a man in the middle cannot move a channel into another client's pool.
+  An empty id is allowed and means the *unnamed* pool (a single-client setup).
+- The version byte is checked on every frame: a v1 bridge talking to a v2 relay (or the
+  reverse) fails with `ErrBadVersion`. Upgrade both sides together.
 
 During the handshake the server sends `PING` and `PROBE` **back to back**: the client
 answers `PONG` as soon as it reads `PING` without waiting for `PROBE`, so measuring RTT
@@ -427,7 +437,7 @@ silently dropping a segment is worse than failing loudly.
 - **No home-grown crypto.** The outer layer is Xray REALITY (indistinguishable from
   ordinary HTTPS), and the REALITY core is a third-party kernel **compiled into the
   binary** (Xray core v1.260327.0). mptp implements no cryptographic algorithm itself.
-- **TCP only in v1.** All tunnels are TCP today; UDP is reserved (`udp: false` in
+- **TCP only.** All tunnels are TCP today; UDP is reserved (`udp: false` in
   `transport.go`) and can be enabled when needed.
 - **Not an open proxy.** The server can only request proxy names the client already
   declared, and the channel port should never be exposed publicly.
@@ -509,7 +519,7 @@ With `metrics_listen` set, `http://<addr>/metrics` exposes:
 | Metric | Type | Meaning |
 |---|---|---|
 | `mptp_channels_healthy` | gauge | Currently healthy channels |
-| `mptp_channel_rate_mbps{id}` | gauge | Last measured rate per channel |
+| `mptp_channel_rate_mbps{id}` | gauge | Last measured rate per channel. Real business traffic updates a smoothed average; re-probe bytes are excluded, and a channel idle for more than 90 s falls back to its probe reading |
 | `mptp_channel_rtt_ms{id}` | gauge | Last measured round-trip time per channel |
 | `mptp_channel_streams{id}` | gauge | Active business streams per channel |
 | `mptp_streams_active` | gauge | Active business streams |
