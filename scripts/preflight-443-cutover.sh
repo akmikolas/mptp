@@ -16,6 +16,9 @@
 #     <site>.<domain> → that site's nginx http (44xx)
 #     default         → the fallback site
 #
+#   plain SSH :22222    → mptp ssh listener (22022), for clients that cannot
+#                         wrap SSH in TLS or use a jump host (e.g. DSH Go)
+#
 # Usage:
 #   scripts/preflight-443-cutover.sh
 #
@@ -28,6 +31,8 @@
 #   SSH_SNI          ssh.example.com                 SNI of SSH over the tunnel
 #   MTPT_WS_LISTEN   127.0.0.1:7003                  mptp ws transport listener
 #   MTPT_SSH_LISTEN  127.0.0.1:22022                 mptp ssh listener (target of the 4460 vhost)
+#   PLAIN_SSH_PORT   22222                            plain SSH port for clients without
+#                                                    TLS/jump support (empty disables the check)
 #   MTPT_CERT        <certificate path>              certificate for the tunnel/SSH SNIs
 #   MTPT_KEY         <private key path>              matching private key
 #
@@ -42,6 +47,7 @@ MTPT_SNI=${MTPT_SNI:-mptp.example.com}
 SSH_SNI=${SSH_SNI:-ssh.example.com}
 MTPT_WS_LISTEN=${MTPT_WS_LISTEN:-127.0.0.1:7003}
 MTPT_SSH_LISTEN=${MTPT_SSH_LISTEN:-127.0.0.1:22022}
+PLAIN_SSH_PORT=${PLAIN_SSH_PORT-22222}
 MTPT_CERT=${MTPT_CERT:-/usr/local/nginx/certs/example.com.crt}
 MTPT_KEY=${MTPT_KEY:-/usr/local/nginx/certs/example.com.key}
 
@@ -107,6 +113,28 @@ is_listening() {
     local port=${1##*:}
     command -v ss >/dev/null 2>&1 || return 2
     ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}\$"
+}
+
+# Is a TCP port reserved from ephemeral allocation (net.ipv4.ip_local_reserved_ports)?
+port_is_reserved() {
+    local p=$1 item a b
+    local f=/proc/sys/net/ipv4/ip_local_reserved_ports
+    [ -r "$f" ] || return 1
+    for item in $(tr ',' ' ' <"$f" 2>/dev/null); do
+        case $item in
+            *-*)
+                a=${item%-*}
+                b=${item#*-}
+                if [ "$p" -ge "$a" ] 2>/dev/null && [ "$p" -le "$b" ] 2>/dev/null; then
+                    return 0
+                fi
+                ;;
+            *)
+                [ "$p" = "$item" ] && return 0
+                ;;
+        esac
+    done
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -272,6 +300,36 @@ for port in 4450 4460; do
         fi
     fi
 done
+
+# ---------------------------------------------------------------------------
+head2 "5b. Plain SSH port (clients without TLS/jump support)"
+
+if [ -n "$PLAIN_SSH_PORT" ]; then
+    if grep -qE "^[[:space:]]*listen[[:space:]]+(\[::\]:)?(0\.0\.0\.0:)?${PLAIN_SSH_PORT}([[:space:]]|$)" "$PROPOSED_CONF" 2>/dev/null; then
+        ok "a server block listens on $PLAIN_SSH_PORT (plain SSH)"
+    else
+        warn "no server block listens on $PLAIN_SSH_PORT (plain SSH for clients that cannot wrap SSH in TLS)"
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        if is_listening "0.0.0.0:$PLAIN_SSH_PORT"; then
+            ok "port $PLAIN_SSH_PORT is listening (remember ufw allow $PLAIN_SSH_PORT/tcp)"
+        else
+            warn "port $PLAIN_SSH_PORT is not listening (reload nginx; ufw must allow it too)"
+        fi
+    fi
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
+        read -r eph_lo eph_hi </proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || { eph_lo=0; eph_hi=0; }
+        if [ "${eph_lo:-0}" -le "$PLAIN_SSH_PORT" ] 2>/dev/null && [ "$PLAIN_SSH_PORT" -le "${eph_hi:-0}" ] 2>/dev/null; then
+            if port_is_reserved "$PLAIN_SSH_PORT"; then
+                ok "port $PLAIN_SSH_PORT is reserved from the ephemeral range ($eph_lo-$eph_hi)"
+            else
+                warn "port $PLAIN_SSH_PORT lies inside the ephemeral range ($eph_lo-$eph_hi) but is not reserved; an outgoing connection can steal it on nginx reload. Set: sysctl -w net.ipv4.ip_local_reserved_ports=$PLAIN_SSH_PORT"
+            fi
+        fi
+    fi
+else
+    warn "PLAIN_SSH_PORT is empty; skipping the plain SSH port check"
+fi
 
 # ---------------------------------------------------------------------------
 head2 "6. Current owner of 443"
