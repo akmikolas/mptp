@@ -12,12 +12,12 @@
 #
 #   TLS ClientHello on :443 → stream map by SNI
 #     mptp.<domain>   → nginx http vhost (4450)  → mptp ws transport (7003)
-#     ssh.<domain>    → stream TLS (4460)        → mptp ssh listener (22022)
 #     <site>.<domain> → that site's nginx http (44xx)
 #     default         → the fallback site
 #
 #   plain SSH :22222    → mptp ssh listener (22022), for clients that cannot
 #                         wrap SSH in TLS or use a jump host (e.g. DSH Go)
+#                         (there is no SSH-over-TLS SNI mapping on 443 any more)
 #
 # Usage:
 #   scripts/preflight-443-cutover.sh
@@ -28,9 +28,8 @@
 #                                                    (optional; skipped if unreadable)
 #   PROPOSED_CONF    <conf dir>/stream/stream.conf   routing table to install after cutover
 #   MTPT_SNI         mptp.example.com                SNI of the tunnel
-#   SSH_SNI          ssh.example.com                 SNI of SSH over the tunnel
 #   MTPT_WS_LISTEN   127.0.0.1:7003                  mptp ws transport listener
-#   MTPT_SSH_LISTEN  127.0.0.1:22022                 mptp ssh listener (target of the 4460 vhost)
+#   MTPT_SSH_LISTEN  127.0.0.1:22022                 mptp ssh listener (target of the plain SSH port)
 #   PLAIN_SSH_PORT   22222                            plain SSH port for clients without
 #                                                    TLS/jump support (empty disables the check)
 #   MTPT_CERT        <certificate path>              certificate for the tunnel/SSH SNIs
@@ -44,7 +43,6 @@ NGINX_CONF_DIR=${NGINX_CONF_DIR:-/usr/local/nginx/conf}
 STREAM_CONF=${STREAM_CONF:-$NGINX_CONF_DIR/stream/stream.conf}
 PROPOSED_CONF=${PROPOSED_CONF:-$NGINX_CONF_DIR/stream/stream.conf}
 MTPT_SNI=${MTPT_SNI:-mptp.example.com}
-SSH_SNI=${SSH_SNI:-ssh.example.com}
 MTPT_WS_LISTEN=${MTPT_WS_LISTEN:-127.0.0.1:7003}
 MTPT_SSH_LISTEN=${MTPT_SSH_LISTEN:-127.0.0.1:22022}
 PLAIN_SSH_PORT=${PLAIN_SSH_PORT-22222}
@@ -275,7 +273,6 @@ check_sni() {
 }
 
 check_sni "$MTPT_SNI" "mptp_ws"
-check_sni "$SSH_SNI" "mptp_ssh"
 
 # ---------------------------------------------------------------------------
 head2 "5. Listening sockets"
@@ -289,9 +286,10 @@ for addr in "$MTPT_WS_LISTEN" "$MTPT_SSH_LISTEN"; do
     esac
 done
 
-# The tunnel vhost (4450) and the SSH stream vhost (4460) are the two local
-# listeners the 443 stream map forwards to.
-for port in 4450 4460; do
+# The tunnel vhost (4450) is the local listener the 443 stream map forwards to
+# for the tunnel SNI. (SSH is no longer routed through 443; it has its own
+# plain port, checked below.)
+for port in 4450; do
     if command -v ss >/dev/null 2>&1; then
         if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}\$"; then
             ok "127.0.0.1:$port is listening"
@@ -367,7 +365,7 @@ if [ -r "$MTPT_CERT" ]; then
         fi
         # -checkhost handles wildcard SANs correctly (*.example.com on the relay);
         # comparing strings manually gives false positives.
-        for sni in "$MTPT_SNI" "$SSH_SNI"; do
+        for sni in "$MTPT_SNI"; do
             if openssl x509 -in "$MTPT_CERT" -noout -checkhost "$sni" >/dev/null 2>&1; then
                 ok "certificate covers $sni"
             else
