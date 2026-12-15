@@ -13,7 +13,7 @@
 #   TLS ClientHello on :443 → stream map by SNI
 #     mptp.<domain>   → nginx http vhost (4450)  → mptp ws transport (7003)
 #     <site>.<domain> → that site's nginx http (44xx)
-#     default         → the fallback site
+#     default         → the sink (TLS handshake rejected, no site served)
 #
 #   plain SSH :22222    → mptp ssh listener (22022), for clients that cannot
 #                         wrap SSH in TLS or use a jump host (e.g. DSH Go)
@@ -234,6 +234,14 @@ else
         ok "the upstream pointed to by default is defined"
     else
         bad "upstream $default_target pointed to by default is not defined"
+    fi
+    if [ "$default_target" = "sink" ]; then
+        # The sink must reject the handshake, or unknown SNI still reaches a site.
+        if grep -rqE '^[[:space:]]*ssl_reject_handshake[[:space:]]+on' "$NGINX_CONF_DIR" --include='*.conf' 2>/dev/null; then
+            ok "default -> sink and ssl_reject_handshake is on"
+        else
+            bad "default -> sink but no ssl_reject_handshake on found under $NGINX_CONF_DIR (the sink would fail the handshake with an error instead of cleanly rejecting it)"
+        fi
     fi
 fi
 
