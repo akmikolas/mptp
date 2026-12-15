@@ -367,6 +367,21 @@ type stripedTransfer struct {
 	responseDone atomic.Bool
 }
 
+// bridgeRefusal marks an OPEN that the bridge answered with a refusal.
+//
+// It is not a channel failure: the bridge understood the request and said
+// no. The usual reason is that the local service of the proxy is not
+// reachable ("ERR dial local failed"). The channels stay in the pool and
+// the transfer is not retried, because the answer is the same every time
+// the transfer is started with the same identifier.
+type bridgeRefusal struct {
+	err error
+}
+
+func (b bridgeRefusal) Error() string { return b.err.Error() }
+
+func (b bridgeRefusal) Unwrap() error { return b.err }
+
 // handleStripedConn serves a user connection over several channels.
 //
 // It is the striped counterpart of handleUserConn: the plain path carries
@@ -410,6 +425,17 @@ func (s *Server) handleStripedConn(name, clientID string, conn net.Conn) {
 				// The channel is gone: drop it so that it is not picked
 				// again and the next attempt gets a healthy set.
 				s.dropChannel(dead, "striped transfer could not open a stream")
+			}
+			var refusal bridgeRefusal
+			if errors.As(err, &refusal) {
+				// The bridge refused the request. The channels are
+				// healthy, so none of them was dropped, and the
+				// transfer is not retried: the bridge answers the
+				// same way for the same identifier.
+				s.log.Warn("striped transfer refused",
+					"listener", name, "transfer", t.id, "width", width, "err", err)
+				conn.Close()
+				return
 			}
 			if attempt == maxChannelAttempts-1 {
 				s.log.Warn("striped transfer failed",
@@ -498,12 +524,14 @@ func (t *stripedTransfer) openStreams() ([]*stripedStream, *Channel, error) {
 	for _, ch := range t.chans {
 		stream, err := ch.sess.OpenStream()
 		if err != nil {
+			// The channel is broken: the stream cannot be opened.
 			return streams, ch, fmt.Errorf("relay: open stream on channel %d: %w", ch.id, err)
 		}
 		s := &stripedStream{ch: ch, stream: stream, br: bufio.NewReader(stream)}
 		streams = append(streams, s)
 
 		if _, err := fmt.Fprint(stream, openCommand(t.name, t.id, t.width)); err != nil {
+			// The channel is broken: the command did not go out.
 			return streams, ch, fmt.Errorf("relay: send OPEN on channel %d: %w", ch.id, err)
 		}
 	}
@@ -513,11 +541,21 @@ func (t *stripedTransfer) openStreams() ([]*stripedStream, *Channel, error) {
 	for _, s := range streams {
 		line, err := s.br.ReadString('\n')
 		if err != nil {
+			// The channel is broken: no answer came.
 			return streams, s.ch, fmt.Errorf("relay: read OPEN reply on channel %d: %w", s.ch.id, err)
 		}
 		if reply := strings.TrimSpace(line); reply != "OK" {
-			return streams, s.ch, fmt.Errorf("relay: bridge refused the transfer on channel %d: %s",
-				s.ch.id, reply)
+			// The bridge refused the request. That is an answer, not a
+			// broken transport: the channel is still healthy and can
+			// carry the next transfer, so it must not be dropped.
+			//
+			// A refusal is the normal outcome when the local service of
+			// the proxy is down ("ERR dial local failed"). Dropping the
+			// channel there would destroy a good channel, force the
+			// bridge to reconnect and turn a failing backend into a
+			// channel churn.
+			return streams, nil, bridgeRefusal{err: fmt.Errorf(
+				"relay: bridge refused the transfer on channel %d: %s", s.ch.id, reply)}
 		}
 	}
 	return streams, nil, nil

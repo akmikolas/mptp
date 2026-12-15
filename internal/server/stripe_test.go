@@ -786,3 +786,97 @@ func TestStripedTransfersRunConcurrently(t *testing.T) {
 		t.Fatalf("bridge: %v", err)
 	}
 }
+
+// A bridge that refuses the transfer (for example because the local service
+// is down) is an application level answer, not a broken channel.
+//
+// The relay must not treat such a refusal as a channel failure: the channel
+// is perfectly healthy and can carry the next transfer. Dropping it would
+// destroy a good channel, force the bridge to reconnect and turn a failing
+// backend into a channel churn.
+func TestStripedTransferKeepsChannelsWhenTheBridgeRefuses(t *testing.T) {
+	const width = 2
+
+	s := newStripedServer(width)
+	var bridgeSess []*smux.Session
+	for i := 0; i < width; i++ {
+		ch, bs := smuxPair(t, uint64(i+1), 100)
+		s.addChannel(ch)
+		bridgeSess = append(bridgeSess, bs)
+	}
+
+	// The bridge refuses every OPEN with the answer it sends when the
+	// local service cannot be reached.
+	bridgeDone := make(chan error, 1)
+	go func() {
+		bridgeDone <- refuseBridge(bridgeSess, "ERR dial local failed")
+	}()
+
+	userSide, relaySide := tcpPair(t)
+	go s.handleUserConn("web", "", relaySide)
+
+	// The user connection ends: there is no response to deliver.
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.ReadAll(userSide)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transfer did not end after the bridge refused it")
+	}
+	if err := <-bridgeDone; err != nil {
+		t.Fatalf("bridge: %v", err)
+	}
+
+	// The channels have to survive: the bridge refused the request, it
+	// did not break the transport.
+	s.mu.Lock()
+	n := len(s.chans)
+	s.mu.Unlock()
+	if n != width {
+		t.Fatalf("channels after a refusal = %d, want %d: the refusal dropped healthy channels", n, width)
+	}
+}
+
+// refuseBridge answers every OPEN with the given refusal and closes the
+// streams.
+func refuseBridge(sessions []*smux.Session, reply string) error {
+	for _, sess := range sessions {
+		go func(sess *smux.Session) {
+			for {
+				stream, err := sess.AcceptStream()
+				if err != nil {
+					return
+				}
+				br := bufio.NewReader(stream)
+				if _, err := br.ReadString('\n'); err != nil {
+					return
+				}
+				_, _ = fmt.Fprint(stream, reply+"\n")
+				_ = stream.Close()
+			}
+		}(sess)
+	}
+	// Wait until both sessions are done. The relay closes the user
+	// connection after the refusal, which ends the streams.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if allStreamsClosed(sessions) {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.New("the bridge did not finish")
+}
+
+// allStreamsClosed reports whether every session has no open stream left.
+func allStreamsClosed(sessions []*smux.Session) bool {
+	for _, sess := range sessions {
+		if sess.NumStreams() > 0 {
+			return false
+		}
+	}
+	return true
+}
